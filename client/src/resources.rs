@@ -1530,30 +1530,12 @@ fn parse_outcome(v: &JVal) -> ResourceOutcome {
     }
 }
 
-fn parse_opt_ts(v: &JVal, at_key: &str, legacy_key: &str, legacy_ms: bool) -> Option<crate::Timestamp> {
-    if let Some(s) = v.get(at_key).and_then(JVal::as_str)
-        && let Ok(ts) = s.parse::<crate::Timestamp>()
-    {
-        return Some(ts);
-    }
-    if let Some(s) = v.get(legacy_key).and_then(JVal::as_str)
-        && let Ok(ts) = s.parse::<crate::Timestamp>()
-    {
-        return Some(ts);
-    }
-    let n = v.get(legacy_key).and_then(JVal::as_u64)?;
-    if n == 0 {
-        return None;
-    }
-    Some(if legacy_ms {
-        crate::proto::timestamp_from_ms_or_us(n)
-    } else {
-        crate::proto::timestamp_from_secs_or_us(n)
-    })
+fn parse_opt_ts(v: &JVal, at_key: &str) -> Option<crate::Timestamp> {
+    v.get(at_key).and_then(JVal::as_str)?.parse::<crate::Timestamp>().ok()
 }
 
-fn parse_ts_default(v: &JVal, at_key: &str, legacy_key: &str, legacy_ms: bool) -> crate::Timestamp {
-    parse_opt_ts(v, at_key, legacy_key, legacy_ms).unwrap_or(crate::Timestamp::UNIX_EPOCH)
+fn parse_ts_default(v: &JVal, at_key: &str) -> crate::Timestamp {
+    parse_opt_ts(v, at_key).unwrap_or(crate::Timestamp::UNIX_EPOCH)
 }
 
 fn parse_kv_val(v: &JVal) -> Result<KvInfo, String> {
@@ -1565,7 +1547,7 @@ fn parse_kv_val(v: &JVal) -> Result<KvInfo, String> {
     let max_bytes = v.get("maxBytes").and_then(JVal::as_u64).unwrap_or(0);
     let when_full = v.get("whenFull").and_then(JVal::as_str).and_then(WhenFull::parse).unwrap_or(WhenFull::Reject);
     let publish_to = v.get("publishTo").and_then(JVal::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-    let created_at = parse_ts_default(v, "createdAt", "created", false);
+    let created_at = parse_ts_default(v, "createdAt");
     let created_by = v.get("createdBy").and_then(JVal::as_str).unwrap_or("").to_string();
     Ok(KvInfo { name, tier, tolerance, read_replicas, ttl, max_bytes, when_full, publish_to, created_at, created_by })
 }
@@ -1592,7 +1574,7 @@ fn parse_consumer_val(v: &JVal) -> Result<ConsumerInfo, String> {
         rate_limit: v.get("rateLimit").and_then(parse_rate_limit_val),
         max_in_flight: v.get("maxInFlight").and_then(JVal::as_u64).unwrap_or(0) as u32,
         active_fetchers: v.get("activeFetchers").and_then(JVal::as_u64).unwrap_or(0) as u32,
-        last_active_at: parse_opt_ts(v, "lastActiveAt", "lastActiveMs", true),
+        last_active_at: parse_opt_ts(v, "lastActiveAt"),
     })
 }
 
@@ -1634,7 +1616,7 @@ fn parse_queue_val(v: &JVal) -> Result<QueueInfo, String> {
         .map(|arr| arr.iter().map(parse_consumer_val).collect::<Result<Vec<_>, _>>())
         .transpose()?
         .unwrap_or_default();
-    let created_at = parse_ts_default(v, "createdAt", "created", false);
+    let created_at = parse_ts_default(v, "createdAt");
     let created_by = v.get("createdBy").and_then(JVal::as_str).unwrap_or("").to_string();
     Ok(QueueInfo {
         name,
@@ -1668,7 +1650,7 @@ fn parse_database_val(v: &JVal) -> Result<DatabaseInfo, String> {
     let read_replicas = parse_read_replicas(v);
     let backup = v.get("backup").and_then(JVal::as_bool).unwrap_or(true);
     let views = v.get("views").and_then(JVal::as_bool).unwrap_or(false);
-    let created_at = parse_ts_default(v, "createdAt", "created", false);
+    let created_at = parse_ts_default(v, "createdAt");
     let created_by = v.get("createdBy").and_then(JVal::as_str).unwrap_or("").to_string();
     Ok(DatabaseInfo { name, tolerance, read_replicas, backup, views, created_at, created_by })
 }
@@ -1677,7 +1659,7 @@ fn parse_catalog_val(v: &JVal) -> Result<CatalogInfo, String> {
     let name = v.get("name").and_then(JVal::as_str).ok_or("missing catalog name")?.to_string();
     let tolerance = v.get("tolerance").and_then(JVal::as_u64).map(|t| t as u8);
     let read_replicas = parse_read_replicas(v);
-    let created_at = parse_ts_default(v, "createdAt", "created", false);
+    let created_at = parse_ts_default(v, "createdAt");
     let created_by = v.get("createdBy").and_then(JVal::as_str).unwrap_or("").to_string();
     Ok(CatalogInfo { name, tolerance, read_replicas, created_at, created_by })
 }
@@ -1770,12 +1752,12 @@ fn parse_schedule_val(v: &JVal) -> Result<ScheduleInfo, String> {
         timezone: text("timezone"),
         missed: v.get("missed").and_then(JVal::as_str).and_then(Missed::parse).unwrap_or_default(),
         paused: v.get("paused").and_then(JVal::as_bool).unwrap_or(false),
-        next_at: parse_opt_ts(v, "nextAt", "nextMs", true),
+        next_at: parse_opt_ts(v, "nextAt"),
         fired: num("fired").unwrap_or(0),
         missed_ticks: num("missedTicks").unwrap_or(0),
-        last_fired_at: parse_opt_ts(v, "lastFiredAt", "lastFiredMs", true),
+        last_fired_at: parse_opt_ts(v, "lastFiredAt"),
         last_error: v.get("lastError").and_then(JVal::as_str).map(str::to_string),
-        created_at: parse_ts_default(v, "createdAt", "created", false),
+        created_at: parse_ts_default(v, "createdAt"),
         created_by: text("createdBy"),
     })
 }
@@ -1822,7 +1804,7 @@ fn parse_outbox_drop(v: &JVal) -> Result<OutboxDrop, String> {
         lane: v.get("lane").and_then(JVal::as_str).unwrap_or("").to_string(),
         doc_id: v.get("docId").and_then(JVal::as_str).map(str::to_string),
         error: v.get("error").and_then(JVal::as_str).unwrap_or("").to_string(),
-        at: parse_ts_default(v, "at", "atMs", true),
+        at: parse_ts_default(v, "at"),
     })
 }
 
@@ -1995,16 +1977,16 @@ mod tests {
         let every = ScheduleSpec::every("t", std::time::Duration::from_secs(300)).paused(true);
         assert_eq!(every.to_json().unwrap(), r#"{"subject":"t","everyMs":300000,"paused":true}"#);
         let body = br#"{"applied":"created","schedule":{"name":"cleanup","subject":"jobs.cleanup","everyMs":0,
-            "cron":"*/5 * * * *","timezone":"","missed":"skip","paused":false,"nextMs":1800000000000,"fired":3,
-            "missedTicks":1,"lastFiredMs":null,"lastError":null,"created":5,"createdBy":"tok"}}"#;
+            "cron":"*/5 * * * *","timezone":"","missed":"skip","paused":false,"nextAt":"2027-01-15T08:00:00Z","fired":3,
+            "missedTicks":1,"lastFiredAt":null,"lastError":null,"createdAt":"2027-01-01T00:00:00Z","createdBy":"tok"}}"#;
         let applied = parse_applied_schedule(body).unwrap();
         assert_eq!(applied.outcome, ResourceOutcome::Created);
-        assert_eq!(applied.schedule.next_at, Some(crate::Timestamp::from_millis(1_800_000_000_000)));
+        assert_eq!(applied.schedule.next_at.unwrap().to_string(), "2027-01-15T08:00:00Z");
         assert_eq!((applied.schedule.fired, applied.schedule.missed_ticks), (3, 1));
         assert_eq!(applied.schedule.last_fired_at, None);
         let rfc_body = br#"{"applied":"created","schedule":{"name":"cleanup","subject":"jobs.cleanup","everyMs":0,
-            "cron":"*/5 * * * *","timezone":"","missed":"skip","paused":false,"nextAt":"2027-01-15T08:00:00.123456Z","nextMs":1800000000000,"fired":0,
-            "missedTicks":0,"lastFiredAt":"2027-01-15T07:55:00Z","lastError":null,"createdAt":"2027-01-01T00:00:00Z","created":5,"createdBy":"tok"}}"#;
+            "cron":"*/5 * * * *","timezone":"","missed":"skip","paused":false,"nextAt":"2027-01-15T08:00:00.123456Z","fired":0,
+            "missedTicks":0,"lastFiredAt":"2027-01-15T07:55:00Z","lastError":null,"createdAt":"2027-01-01T00:00:00Z","createdBy":"tok"}}"#;
         let rfc = parse_applied_schedule(rfc_body).unwrap();
         assert_eq!(rfc.schedule.next_at.unwrap().to_string(), "2027-01-15T08:00:00.123456Z");
         assert_eq!(rfc.schedule.last_fired_at.unwrap().to_string(), "2027-01-15T07:55:00Z");
@@ -2027,7 +2009,7 @@ mod tests {
         );
         assert_eq!(KvSpec::new().no_publish().to_json().unwrap(), r#"{"publishTo":null}"#);
         let parsed = parse_applied_kv(
-            br#"{"applied":"created","kv":{"name":"sessions","tier":"memory","tolerance":2,"readReplicas":"all","ttlSecs":900,"maxBytes":1024,"whenFull":"evict","publishTo":"kv.sessions","created":100,"createdBy":"token:app"}}"#,
+            br#"{"applied":"created","kv":{"name":"sessions","tier":"memory","tolerance":2,"readReplicas":"all","ttlSecs":900,"maxBytes":1024,"whenFull":"evict","publishTo":"kv.sessions","createdAt":"2027-01-01T00:00:00Z","createdBy":"token:app"}}"#,
         )
         .unwrap();
         assert_eq!(parsed.outcome, ResourceOutcome::Created);
@@ -2053,7 +2035,7 @@ mod tests {
             r#"{"subjects":["orders.>","billing.*"],"tier":"durable","maxAgeSecs":3600,"ackWaitSecs":60,"latestPerSubject":true,"maxDeliveries":5,"deadLetterSubject":"dlq.orders"}"#
         );
         let parsed = parse_applied_queue(
-            br#"{"applied":"updated","queue":{"name":"jobs","subjects":["orders.>","billing.*"],"tier":"durable","tolerance":null,"maxBytes":0,"maxAgeSecs":3600,"ackWaitSecs":60,"latestPerSubject":true,"maxDeliveries":5,"deadLetterSubject":"dlq.orders","created":1,"createdBy":"admin"}}"#,
+            br#"{"applied":"updated","queue":{"name":"jobs","subjects":["orders.>","billing.*"],"tier":"durable","tolerance":null,"maxBytes":0,"maxAgeSecs":3600,"ackWaitSecs":60,"latestPerSubject":true,"maxDeliveries":5,"deadLetterSubject":"dlq.orders","createdAt":"2027-01-01T00:00:00Z","createdBy":"admin"}}"#,
         )
         .unwrap();
         assert_eq!(parsed.outcome, ResourceOutcome::Updated);
@@ -2066,7 +2048,7 @@ mod tests {
     #[test]
     fn database_list_parse() {
         let parsed = parse_database_list(
-            br#"{"databases":[{"name":"main","tolerance":null,"readReplicas":"2","created":5,"createdBy":"token:app"}]}"#,
+            br#"{"databases":[{"name":"main","tolerance":null,"readReplicas":"2","createdAt":"2027-01-01T00:00:00Z","createdBy":"token:app"}]}"#,
         )
         .unwrap();
         assert_eq!(parsed.len(), 1);
@@ -2083,9 +2065,9 @@ mod tests {
         assert_eq!(DatabaseSpec::new().backup(true).to_json(), r#"{"backup":true}"#);
         let parsed = parse_database_list(
             br#"{"databases":[
-                {"name":"main","tolerance":1,"readReplicas":null,"backup":true,"created":1,"createdBy":"admin"},
-                {"name":"scratch","tolerance":null,"readReplicas":"all","backup":false,"created":2,"createdBy":"admin"},
-                {"name":"legacy","tolerance":null,"readReplicas":null,"created":3,"createdBy":"admin"}
+                {"name":"main","tolerance":1,"readReplicas":null,"backup":true,"createdAt":"2027-01-01T00:00:00Z","createdBy":"admin"},
+                {"name":"scratch","tolerance":null,"readReplicas":"all","backup":false,"createdAt":"2027-01-01T00:00:00Z","createdBy":"admin"},
+                {"name":"legacy","tolerance":null,"readReplicas":null,"createdAt":"2027-01-01T00:00:00Z","createdBy":"admin"}
             ]}"#,
         )
         .unwrap();
@@ -2149,9 +2131,9 @@ mod tests {
                     "rateLimit":{"max":5,"perMs":1000},
                     "maxInFlight":2,
                     "activeFetchers":1,
-                    "lastActiveMs":1700000000000
+                    "lastActiveAt":"2023-11-14T22:13:20Z"
                 }],
-                "created":100,
+                "createdAt":"2027-01-01T00:00:00Z",
                 "createdBy":"admin"
             }"#,
         )
@@ -2177,7 +2159,7 @@ mod tests {
         );
 
         let c_reply = parse_consumer_controls_reply(
-            br#"{"ok":true,"consumer":{"name":"workers","acked":1,"leased":0,"lag":0,"paused":true,"maxInFlight":3,"activeFetchers":0,"lastActiveMs":9}}"#,
+            br#"{"ok":true,"consumer":{"name":"workers","acked":1,"leased":0,"lag":0,"paused":true,"maxInFlight":3,"activeFetchers":0,"lastActiveAt":"1970-01-01T00:00:00.009Z"}}"#,
         )
         .unwrap()
         .unwrap();
@@ -2219,7 +2201,7 @@ mod tests {
                     "lastError":"",
                     "lastDropError":"bad doc"
                 }],
-                "recentDrops":[{"lsn":11,"lane":"collection:shop.pages","docId":"p9","error":"bad doc","atMs":1000}]
+                "recentDrops":[{"lsn":11,"lane":"collection:shop.pages","docId":"p9","error":"bad doc","at":"1970-01-01T00:00:01Z"}]
             }"#,
         )
         .unwrap();

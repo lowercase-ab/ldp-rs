@@ -14,7 +14,7 @@ use std::time::Duration;
 /// The newest protocol version spoken here (`ldp_client::proto::VERSION`).
 pub const VERSION: u16 = 21;
 /// The oldest protocol version spoken here (`ldp_client::proto::MIN_VERSION`).
-pub const MIN_VERSION: u16 = 19;
+pub const MIN_VERSION: u16 = 21;
 
 pub const T_CONNECT: u8 = 0x01;
 pub const T_PING: u8 = 0x05;
