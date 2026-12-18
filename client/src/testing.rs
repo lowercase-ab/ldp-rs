@@ -459,6 +459,12 @@ impl SimHarness {
         Self::connect(&url, opts).await
     }
 
+    /// Return `true` when `SimHarness::use_sim` has a usable simulator available
+    /// (`LDP_SIM_URL`, a local `ldp` binary via `LDP_BIN` or `PATH`, or `docker` on `PATH`).
+    pub fn is_available() -> bool {
+        is_sim_available()
+    }
+
     /// Attach if `opts.http_url` or `LDP_SIM_URL` is set; otherwise spawn one
     /// via [`SimHarness::start`].
     pub async fn use_sim(mut opts: SimOptions) -> Result<Self, Error> {
@@ -932,6 +938,30 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Return `true` when [`SimHarness::use_sim`] has a usable simulator available
+/// (`LDP_SIM_URL`, a local `ldp` binary via `LDP_BIN` or `PATH`, or `docker` on `PATH`).
+pub fn is_sim_available() -> bool {
+    if env_opt("LDP_SIM_URL").is_some() {
+        return true;
+    }
+    if find_ldp_bin(None).is_some_and(|p| bin_available(&p)) {
+        return true;
+    }
+    find_in_path("docker").is_some()
+}
+
+fn bin_available(p: &Path) -> bool {
+    if p.as_os_str().is_empty() {
+        return false;
+    }
+    let is_bare = p.parent().is_none_or(|parent| parent.as_os_str().is_empty());
+    if is_bare {
+        p.to_str().is_some_and(|name| find_in_path(name).is_some()) || p.exists()
+    } else {
+        p.exists()
+    }
 }
 
 fn find_ldp_bin(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -1419,5 +1449,16 @@ mod tests {
     fn decode_chunked_roundtrip() {
         let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         assert_eq!(decode_chunked_body(raw).unwrap(), b"hello world");
+    }
+
+    #[test]
+    fn bin_available_checks_paths_and_commands() {
+        assert!(!bin_available(Path::new("")));
+        assert!(!bin_available(Path::new("/definitely/missing/ldp-binary")));
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        assert!(bin_available(&manifest));
+        assert!(bin_available(Path::new("sh")));
+        assert!(!bin_available(Path::new("ldp-definitely-missing-cmd-xyz")));
+        assert_eq!(SimHarness::is_available(), is_sim_available());
     }
 }

@@ -1300,6 +1300,7 @@ impl KvReply {
 pub struct Delivered {
     /// Its place in the queue's log.
     pub seq: u64,
+    /// Unix timestamp in seconds when the message was stored.
     pub time: u64,
     /// How often it has been handed out, this time included.
     pub deliveries: u32,
@@ -1332,6 +1333,7 @@ impl Delivered {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeekedMessage {
     pub seq: u64,
+    /// Unix timestamp in seconds when the message was stored.
     pub time: u64,
     pub subject: String,
     pub reply: Option<String>,
@@ -1418,6 +1420,7 @@ pub struct KvEvent {
     pub key: Bytes,
     pub op: KvEventOp,
     pub version: u64,
+    /// Unix timestamp in seconds when the mutation occurred.
     pub time: u64,
 }
 
