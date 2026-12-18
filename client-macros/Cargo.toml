@@ -1,0 +1,26 @@
+[package]
+name = "ldp-client-macros"
+version = "0.1.13"
+edition = "2024"
+description = "Compile-time SQL query and database migration macros for ldp-client"
+license.workspace = true
+publish.workspace = true
+
+[lib]
+proc-macro = true
+
+[features]
+default = []
+uuid = []
+decimal = []
+jiff = []
+json = []
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ldp-wire = { path = "../wire" }
+sha2 = "0.11"
+syn = { version = "3", features = ["full"] }

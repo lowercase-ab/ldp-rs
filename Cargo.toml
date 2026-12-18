@@ -1,0 +1,7 @@
+[workspace]
+resolver = "3"
+members = ["client", "client-macros", "wire"]
+
+[workspace.package]
+license = "LicenseRef-Lowercase-Proprietary"
+publish = false
