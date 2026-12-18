@@ -158,9 +158,144 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// The newest protocol version this crate speaks.
-pub const VERSION: u16 = 20;
+pub const VERSION: u16 = 21;
 /// The oldest protocol version this crate still speaks.
 pub const MIN_VERSION: u16 = 19;
+/// First protocol version encoding wire timestamps as `i64` UTC microseconds.
+pub const VERSION_TIMESTAMPS_US: u16 = 21;
+
+/// Convert a legacy stored/forwarded Unix-seconds-or-microseconds `u64` into
+/// a [`crate::Timestamp`]. Values `>= 100_000_000_000` (after ~5138 AD in
+/// seconds) are treated as microseconds; smaller values as whole Unix seconds.
+#[inline]
+pub const fn timestamp_from_secs_or_us(v: u64) -> crate::Timestamp {
+    if v >= 100_000_000_000 {
+        crate::Timestamp::from_micros(v as i64)
+    } else {
+        crate::Timestamp::from_secs(v as i64)
+    }
+}
+
+/// Convert a legacy stored/forwarded Unix-milliseconds-or-microseconds `u64`
+/// into a [`crate::Timestamp`]. Values `>= 100_000_000_000_000` (after ~5138 AD
+/// in milliseconds / after ~1973 in microseconds) are treated as microseconds;
+/// smaller values as Unix milliseconds.
+#[inline]
+pub const fn timestamp_from_ms_or_us(v: u64) -> crate::Timestamp {
+    if v >= 100_000_000_000_000 {
+        crate::Timestamp::from_micros(v as i64)
+    } else {
+        crate::Timestamp::from_millis(v as i64)
+    }
+}
+
+/// Normalize a timestamp received over inter-node mesh when an `0.1.16` node at
+/// `format < 68` encoded Unix seconds into a slot decoded as `v21` microseconds
+/// during the brief cluster-wide `67 -> 68` Raft apply window.
+#[inline]
+pub const fn normalize_transition_secs_ts(ts: crate::Timestamp) -> crate::Timestamp {
+    let us = ts.as_micros();
+    if us >= 1_000_000_000 && us < 100_000_000_000 {
+        crate::Timestamp::from_secs(us)
+    } else {
+        ts
+    }
+}
+
+/// Normalize mesh-decoded timestamps inside a [`KvReply`] across the `67 -> 68`
+/// format cutover.
+pub fn normalize_transition_kv_reply(reply: &mut KvReply) {
+    match reply {
+        KvReply::Value(Some(e)) => e.time = normalize_transition_secs_ts(e.time),
+        KvReply::Entries { items, .. } => {
+            for (_, e) in items {
+                e.time = normalize_transition_secs_ts(e.time);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Normalize mesh-decoded timestamps inside a [`LockReply`] across the `67 -> 68`
+/// format cutover.
+pub fn normalize_transition_lock_reply(reply: &mut LockReply) {
+    if let LockReply::List(locks) = reply {
+        for lock in locks {
+            for h in &mut lock.holders {
+                h.since = normalize_transition_secs_ts(h.since);
+            }
+        }
+    }
+}
+
+/// Normalize mesh-decoded timestamps inside a [`QueueReply`] across the `67 -> 68`
+/// format cutover.
+pub fn normalize_transition_queue_reply(reply: &mut QueueReply) {
+    match reply {
+        QueueReply::Messages { messages, .. } => {
+            for m in messages {
+                m.time = normalize_transition_secs_ts(m.time);
+            }
+        }
+        QueueReply::Peeked { messages, .. } => {
+            for m in messages {
+                m.time = normalize_transition_secs_ts(m.time);
+            }
+        }
+        QueueReply::Message { message: Some(m) } => {
+            m.time = normalize_transition_secs_ts(m.time);
+        }
+        _ => {}
+    }
+}
+
+#[inline]
+fn put_ts_secs(out: &mut BytesMut, ts: crate::Timestamp, proto_version: u16) {
+    if proto_version >= VERSION_TIMESTAMPS_US {
+        out.put_i64(ts.as_micros());
+    } else {
+        out.put_u64(ts.as_secs().max(0) as u64);
+    }
+}
+
+#[inline]
+fn get_ts_secs(b: &mut Bytes, proto_version: u16) -> Result<crate::Timestamp, ProtoError> {
+    let raw = get_u64(b)?;
+    Ok(if proto_version >= VERSION_TIMESTAMPS_US {
+        crate::Timestamp::from_micros(raw as i64)
+    } else {
+        timestamp_from_secs_or_us(raw)
+    })
+}
+
+#[inline]
+fn take_ts_secs_slice(body: &mut &[u8], proto_version: u16) -> Result<crate::Timestamp, ProtoError> {
+    let raw = take_u64_slice(body)?;
+    Ok(if proto_version >= VERSION_TIMESTAMPS_US {
+        crate::Timestamp::from_micros(raw as i64)
+    } else {
+        timestamp_from_secs_or_us(raw)
+    })
+}
+
+#[inline]
+fn put_ts_ms(out: &mut BytesMut, ts: crate::Timestamp, proto_version: u16) {
+    if proto_version >= VERSION_TIMESTAMPS_US {
+        out.put_i64(ts.as_micros());
+    } else {
+        out.put_u64(ts.as_millis().max(0) as u64);
+    }
+}
+
+#[inline]
+fn get_ts_ms(b: &mut Bytes, proto_version: u16) -> Result<crate::Timestamp, ProtoError> {
+    let raw = get_u64(b)?;
+    Ok(if proto_version >= VERSION_TIMESTAMPS_US {
+        crate::Timestamp::from_micros(raw as i64)
+    } else {
+        crate::Timestamp::from_millis(raw as i64)
+    })
+}
 /// Optional capability flags this crate supports.
 /// Capability bit: server understands `sqlwire::FLAG_BEGIN` (piggybacked `BEGIN` on first SQL statement).
 pub const FEAT_SQL_BEGIN: u64 = 1;
@@ -542,8 +677,8 @@ pub struct Connected {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub version: u64,
-    /// When it was written: seconds since the epoch, by the leader's clock.
-    pub time: u64,
+    /// When it was written, by the leader's clock.
+    pub time: crate::Timestamp,
     /// The headers it was written with.
     pub headers: Headers,
     pub value: Bytes,
@@ -785,7 +920,7 @@ pub struct LockHolderInfo {
     pub token: u64,
     pub write: bool,
     pub owner: String,
-    pub since: u64,
+    pub since: crate::Timestamp,
     pub lease_left_ms: u64,
     /// 0 for standalone locks; non-zero when held under a lock session.
     pub session: u64,
@@ -830,6 +965,10 @@ impl LockReply {
     }
 
     pub fn encode(&self, out: &mut BytesMut) {
+        self.encode_version(out, VERSION);
+    }
+
+    pub fn encode_version(&self, out: &mut BytesMut, proto_version: u16) {
         match self {
             LockReply::Error { code, message } => {
                 out.put_u8(0);
@@ -860,7 +999,7 @@ impl LockReply {
                         out.put_u64(h.token);
                         out.put_u8(u8::from(h.write));
                         put_str(out, &h.owner);
-                        out.put_u64(h.since);
+                        put_ts_secs(out, h.since, proto_version);
                         out.put_u64(h.lease_left_ms);
                         out.put_u64(h.session);
                     }
@@ -870,6 +1009,10 @@ impl LockReply {
     }
 
     pub fn decode(b: &mut Bytes) -> Result<LockReply, ProtoError> {
+        Self::decode_version(b, VERSION)
+    }
+
+    pub fn decode_version(b: &mut Bytes, proto_version: u16) -> Result<LockReply, ProtoError> {
         Ok(match get_u8(b)? {
             0 => LockReply::Error { code: get_u8(b)?, message: get_str(b)? },
             1 => LockReply::Granted { token: get_u64(b)?, lease_ms: get_u32(b)? },
@@ -895,7 +1038,7 @@ impl LockReply {
                         let token = get_u64(b)?;
                         let write = get_u8(b)? != 0;
                         let owner = get_str(b)?;
-                        let since = get_u64(b)?;
+                        let since = get_ts_secs(b, proto_version)?;
                         let lease_left_ms = get_u64(b)?;
                         let session = get_u64(b)?;
                         holders.push(LockHolderInfo { token, write, owner, since, lease_left_ms, session });
@@ -912,7 +1055,7 @@ impl LockReply {
 /// The longest a message may be delayed: 30 days.
 pub const MAX_DELAY_MS: u64 = 30 * 24 * 3600 * 1000;
 /// The header a delayed message or a schedule's tick carries: when it was
-/// due (milliseconds since the Unix epoch), however late it went out.
+/// due (UTC RFC 3339 on format 68+), however late it went out.
 pub const TICK_HEADER: &str = "ldp-tick";
 /// The header a schedule's tick carries: the schedule's name.
 pub const SCHEDULE_HEADER: &str = "ldp-schedule";
@@ -936,11 +1079,10 @@ pub const DLQ_MSG_ID_HEADER: &str = "ldp-dlq-msg-id";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TimerOp {
     /// Publish later: `delay_ms` from when the cluster has it, or at
-    /// `at_ms` (milliseconds since the Unix epoch) if that is not 0. It goes
-    /// out like a stored publish (subscribers and queues). A non-empty
-    /// `msg_id` replaces a delayed message waiting with that id (and is the
-    /// id it is published with). `sync`: wait for durable `fdatasync` before
-    /// answering.
+    /// `at` if set. It goes out like a stored publish (subscribers and queues).
+    /// A non-empty `msg_id` replaces a delayed message waiting with that id
+    /// (and is the id it is published with). `sync`: wait for durable
+    /// `fdatasync` before answering.
     Delay {
         subject: String,
         reply: Option<String>,
@@ -948,7 +1090,7 @@ pub enum TimerOp {
         headers: Headers,
         payload: Bytes,
         delay_ms: u64,
-        at_ms: u64,
+        at: Option<crate::Timestamp>,
         sync: bool,
     },
     /// Take back the delayed message waiting with this id.
@@ -957,8 +1099,12 @@ pub enum TimerOp {
 
 impl TimerOp {
     pub fn encode(&self, out: &mut BytesMut) {
+        self.encode_version(out, VERSION);
+    }
+
+    pub fn encode_version(&self, out: &mut BytesMut, proto_version: u16) {
         match self {
-            TimerOp::Delay { subject, reply, msg_id, headers, payload, delay_ms, at_ms, sync } => {
+            TimerOp::Delay { subject, reply, msg_id, headers, payload, delay_ms, at, sync } => {
                 out.put_u8(if *sync { 1 | OP_SYNC } else { 1 });
                 put_str(out, subject);
                 put_reply(out, reply.as_deref());
@@ -966,7 +1112,18 @@ impl TimerOp {
                 put_headers(out, headers);
                 put_blob(out, payload);
                 out.put_u64(*delay_ms);
-                out.put_u64(*at_ms);
+                let raw_at = match at {
+                    None => 0u64,
+                    Some(ts) => {
+                        if proto_version >= VERSION_TIMESTAMPS_US {
+                            let u = ts.as_micros();
+                            if u == 0 { 1 } else { u as u64 }
+                        } else {
+                            ts.as_millis().max(1) as u64
+                        }
+                    }
+                };
+                out.put_u64(raw_at);
             }
             TimerOp::Cancel { msg_id } => {
                 out.put_u8(2);
@@ -976,19 +1133,30 @@ impl TimerOp {
     }
 
     pub fn decode(b: &mut Bytes) -> Result<TimerOp, ProtoError> {
+        Self::decode_version(b, VERSION)
+    }
+
+    pub fn decode_version(b: &mut Bytes, proto_version: u16) -> Result<TimerOp, ProtoError> {
         let tag = get_u8(b)?;
         let sync = tag & OP_SYNC != 0;
         Ok(match tag & !OP_SYNC {
-            1 => TimerOp::Delay {
-                subject: get_str(b)?,
-                reply: get_reply(b)?,
-                msg_id: get_str(b)?,
-                headers: get_headers(b)?,
-                payload: get_blob(b)?,
-                delay_ms: get_u64(b)?,
-                at_ms: get_u64(b)?,
-                sync,
-            },
+            1 => {
+                let subject = get_str(b)?;
+                let reply = get_reply(b)?;
+                let msg_id = get_str(b)?;
+                let headers = get_headers(b)?;
+                let payload = get_blob(b)?;
+                let delay_ms = get_u64(b)?;
+                let raw_at = get_u64(b)?;
+                let at = if raw_at == 0 {
+                    None
+                } else if proto_version >= VERSION_TIMESTAMPS_US {
+                    Some(crate::Timestamp::from_micros(raw_at as i64))
+                } else {
+                    Some(crate::Timestamp::from_millis(raw_at as i64))
+                };
+                TimerOp::Delay { subject, reply, msg_id, headers, payload, delay_ms, at, sync }
+            }
             2 if !sync => TimerOp::Cancel { msg_id: get_str(b)? },
             _ => return Err(ProtoError::Invalid("timer op")),
         })
@@ -1001,10 +1169,10 @@ pub enum TimerReply {
         code: u8,
         message: String,
     },
-    /// Kept: it goes out at `at_ms` (milliseconds since the Unix epoch).
+    /// Kept: it goes out at `at`.
     /// `replaced`: a message waiting with its id was taken back for it.
     Delayed {
-        at_ms: u64,
+        at: crate::Timestamp,
         replaced: bool,
     },
     /// `found`: a message was waiting with the id, and is taken back.
@@ -1019,15 +1187,19 @@ impl TimerReply {
     }
 
     pub fn encode(&self, out: &mut BytesMut) {
+        self.encode_version(out, VERSION);
+    }
+
+    pub fn encode_version(&self, out: &mut BytesMut, proto_version: u16) {
         match self {
             TimerReply::Error { code, message } => {
                 out.put_u8(0);
                 out.put_u8(*code);
                 put_str(out, message);
             }
-            TimerReply::Delayed { at_ms, replaced } => {
+            TimerReply::Delayed { at, replaced } => {
                 out.put_u8(1);
-                out.put_u64(*at_ms);
+                put_ts_ms(out, *at, proto_version);
                 out.put_u8(u8::from(*replaced));
             }
             TimerReply::Cancelled { found } => {
@@ -1038,9 +1210,13 @@ impl TimerReply {
     }
 
     pub fn decode(b: &mut Bytes) -> Result<TimerReply, ProtoError> {
+        Self::decode_version(b, VERSION)
+    }
+
+    pub fn decode_version(b: &mut Bytes, proto_version: u16) -> Result<TimerReply, ProtoError> {
         Ok(match get_u8(b)? {
             0 => TimerReply::Error { code: get_u8(b)?, message: get_str(b)? },
-            1 => TimerReply::Delayed { at_ms: get_u64(b)?, replaced: get_u8(b)? != 0 },
+            1 => TimerReply::Delayed { at: get_ts_ms(b, proto_version)?, replaced: get_u8(b)? != 0 },
             2 => TimerReply::Cancelled { found: get_u8(b)? != 0 },
             _ => return Err(ProtoError::Invalid("timer reply")),
         })
@@ -1219,6 +1395,10 @@ impl KvOp {
 
 impl KvReply {
     pub fn encode(&self, out: &mut BytesMut) {
+        self.encode_version(out, VERSION);
+    }
+
+    pub fn encode_version(&self, out: &mut BytesMut, proto_version: u16) {
         match self {
             KvReply::Error { code, message } => {
                 out.put_u8(0);
@@ -1230,7 +1410,7 @@ impl KvReply {
                 out.put_u8(entry.is_some() as u8);
                 if let Some(e) = entry {
                     out.put_u64(e.version);
-                    out.put_u64(e.time);
+                    put_ts_secs(out, e.time, proto_version);
                     put_headers(out, &e.headers);
                     put_blob(out, &e.value);
                 }
@@ -1251,7 +1431,7 @@ impl KvReply {
                 for (key, e) in items {
                     put_bytes(out, key);
                     out.put_u64(e.version);
-                    out.put_u64(e.time);
+                    put_ts_secs(out, e.time, proto_version);
                     put_headers(out, &e.headers);
                     put_blob(out, &e.value);
                 }
@@ -1265,8 +1445,17 @@ impl KvReply {
     }
 
     pub fn decode(b: &mut Bytes) -> Result<KvReply, ProtoError> {
+        Self::decode_version(b, VERSION)
+    }
+
+    pub fn decode_version(b: &mut Bytes, proto_version: u16) -> Result<KvReply, ProtoError> {
         let entry = |b: &mut Bytes| -> Result<Entry, ProtoError> {
-            Ok(Entry { version: get_u64(b)?, time: get_u64(b)?, headers: get_headers(b)?, value: get_blob(b)? })
+            Ok(Entry {
+                version: get_u64(b)?,
+                time: get_ts_secs(b, proto_version)?,
+                headers: get_headers(b)?,
+                value: get_blob(b)?,
+            })
         };
         Ok(match get_u8(b)? {
             0 => KvReply::Error { code: get_u8(b)?, message: get_str(b)? },
@@ -1300,8 +1489,8 @@ impl KvReply {
 pub struct Delivered {
     /// Its place in the queue's log.
     pub seq: u64,
-    /// Unix timestamp in seconds when the message was stored.
-    pub time: u64,
+    /// UTC timestamp when the message was stored.
+    pub time: crate::Timestamp,
     /// How often it has been handed out, this time included.
     pub deliveries: u32,
     pub subject: String,
@@ -1333,8 +1522,8 @@ impl Delivered {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeekedMessage {
     pub seq: u64,
-    /// Unix timestamp in seconds when the message was stored.
-    pub time: u64,
+    /// UTC timestamp when the message was stored.
+    pub time: crate::Timestamp,
     pub subject: String,
     pub reply: Option<String>,
     pub msg_id: String,
@@ -1420,8 +1609,8 @@ pub struct KvEvent {
     pub key: Bytes,
     pub op: KvEventOp,
     pub version: u64,
-    /// Unix timestamp in seconds when the mutation occurred.
-    pub time: u64,
+    /// UTC timestamp when the mutation occurred.
+    pub time: crate::Timestamp,
 }
 
 /// What happened to a key-value entry.
@@ -1544,7 +1733,11 @@ pub fn insert_kv_event_headers(headers: &mut Headers, kv: &str, key: &[u8], op: 
     }
     headers.insert(OP_HEADER, op.as_str());
     headers.insert(VERSION_HEADER, version.to_string());
-    headers.insert(TIME_HEADER, time.to_string());
+    if time >= 100_000_000_000 {
+        headers.insert(TIME_HEADER, crate::sqlwire::format_timestamp(time as i64, true));
+    } else {
+        headers.insert(TIME_HEADER, time.to_string());
+    }
 }
 
 impl KvEvent {
@@ -1562,7 +1755,15 @@ impl KvEvent {
         };
         let op = KvEventOp::parse(headers.get(OP_HEADER)?)?;
         let version = headers.get(VERSION_HEADER)?.parse::<u64>().ok()?;
-        let time = headers.get(TIME_HEADER).and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
+        let time = headers
+            .get(TIME_HEADER)
+            .and_then(|t| {
+                t.parse::<u64>()
+                    .ok()
+                    .map(timestamp_from_secs_or_us)
+                    .or_else(|| t.parse::<crate::Timestamp>().ok())
+            })
+            .unwrap_or(crate::Timestamp::UNIX_EPOCH);
         Some(KvEvent { kv, key, op, version, time })
     }
 
@@ -1703,9 +1904,9 @@ impl QueueReply {
     }
 }
 
-fn put_peeked(out: &mut BytesMut, m: &PeekedMessage) {
+fn put_peeked_version(out: &mut BytesMut, m: &PeekedMessage, proto_version: u16) {
     out.put_u64(m.seq);
-    out.put_u64(m.time);
+    put_ts_secs(out, m.time, proto_version);
     put_str(out, &m.subject);
     put_reply(out, m.reply.as_deref());
     put_str(out, &m.msg_id);
@@ -1713,10 +1914,10 @@ fn put_peeked(out: &mut BytesMut, m: &PeekedMessage) {
     put_blob(out, &m.payload);
 }
 
-fn get_peeked(b: &mut Bytes) -> Result<PeekedMessage, ProtoError> {
+fn get_peeked_version(b: &mut Bytes, proto_version: u16) -> Result<PeekedMessage, ProtoError> {
     Ok(PeekedMessage {
         seq: get_u64(b)?,
-        time: get_u64(b)?,
+        time: get_ts_secs(b, proto_version)?,
         subject: get_str(b)?,
         reply: get_reply(b)?,
         msg_id: get_str(b)?,
@@ -1895,6 +2096,10 @@ impl QueueOp {
 
 impl QueueReply {
     pub fn encode(&self, out: &mut BytesMut) {
+        self.encode_version(out, VERSION);
+    }
+
+    pub fn encode_version(&self, out: &mut BytesMut, proto_version: u16) {
         match self {
             QueueReply::Error { code, message } => {
                 out.put_u8(0);
@@ -1915,7 +2120,7 @@ impl QueueReply {
                 out.put_u16(messages.len() as u16);
                 for m in messages {
                     out.put_u64(m.seq);
-                    out.put_u64(m.time);
+                    put_ts_secs(out, m.time, proto_version);
                     out.put_u32(m.deliveries);
                     put_str(out, &m.subject);
                     put_reply(out, m.reply.as_deref());
@@ -1933,14 +2138,14 @@ impl QueueReply {
                 out.put_u8(*more as u8);
                 out.put_u16(messages.len() as u16);
                 for m in messages {
-                    put_peeked(out, m);
+                    put_peeked_version(out, m, proto_version);
                 }
             }
             QueueReply::Message { message } => {
                 out.put_u8(5);
                 out.put_u8(message.is_some() as u8);
                 if let Some(m) = message {
-                    put_peeked(out, m);
+                    put_peeked_version(out, m, proto_version);
                 }
             }
             QueueReply::Deleted { deleted, freed_bytes } => {
@@ -1970,6 +2175,10 @@ impl QueueReply {
     }
 
     pub fn decode(b: &mut Bytes) -> Result<QueueReply, ProtoError> {
+        Self::decode_version(b, VERSION)
+    }
+
+    pub fn decode_version(b: &mut Bytes, proto_version: u16) -> Result<QueueReply, ProtoError> {
         Ok(match get_u8(b)? {
             0 => QueueReply::Error { code: get_u8(b)?, message: get_str(b)? },
             1 => QueueReply::Stored { queues: get_u16(b)?, reached: get_u32(b)? },
@@ -1981,7 +2190,7 @@ impl QueueReply {
                 for _ in 0..count {
                     messages.push(Delivered {
                         seq: get_u64(b)?,
-                        time: get_u64(b)?,
+                        time: get_ts_secs(b, proto_version)?,
                         deliveries: get_u32(b)?,
                         subject: get_str(b)?,
                         reply: get_reply(b)?,
@@ -2001,13 +2210,13 @@ impl QueueReply {
                 let count = get_u16(b)? as usize;
                 let mut messages = Vec::with_capacity(count.min(b.remaining() / 24));
                 for _ in 0..count {
-                    messages.push(get_peeked(b)?);
+                    messages.push(get_peeked_version(b, proto_version)?);
                 }
                 QueueReply::Peeked { first, last, total, bytes, more, messages }
             }
             5 => {
                 let present = get_u8(b)? != 0;
-                QueueReply::Message { message: if present { Some(get_peeked(b)?) } else { None } }
+                QueueReply::Message { message: if present { Some(get_peeked_version(b, proto_version)?) } else { None } }
             }
             6 => QueueReply::Deleted { deleted: get_u64(b)?, freed_bytes: get_u64(b)? },
             7 => QueueReply::Purged { deleted: get_u64(b)?, freed_bytes: get_u64(b)?, more: get_u8(b)? != 0 },
@@ -2421,9 +2630,22 @@ pub fn encode_kv_resp_raw_value(
     out: &mut BytesMut,
     req_id: u32,
     version: u64,
-    time: u64,
+    time: crate::Timestamp,
     raw_headers: &[u8],
     raw_value: &[u8],
+) {
+    encode_kv_resp_raw_value_version(out, req_id, version, time, raw_headers, raw_value, VERSION);
+}
+
+#[inline]
+pub fn encode_kv_resp_raw_value_version(
+    out: &mut BytesMut,
+    req_id: u32,
+    version: u64,
+    time: crate::Timestamp,
+    raw_headers: &[u8],
+    raw_value: &[u8],
+    proto_version: u16,
 ) {
     let hdr_len = if raw_headers.is_empty() { 2 } else { raw_headers.len() };
     let frame_len = 27 + hdr_len + raw_value.len();
@@ -2434,7 +2656,11 @@ pub fn encode_kv_resp_raw_value(
     out.put_u8(1);
     out.put_u8(1);
     out.put_u64(version);
-    out.put_u64(time);
+    if proto_version >= VERSION_TIMESTAMPS_US {
+        out.put_i64(time.as_micros());
+    } else {
+        out.put_u64(time.as_secs().max(0) as u64);
+    }
     if raw_headers.is_empty() {
         out.put_u16(0);
     } else {
@@ -2446,9 +2672,15 @@ pub fn encode_kv_resp_raw_value(
 /// Write a complete `KV_RESP` frame for `reply` directly into `out`.
 #[inline]
 pub fn encode_kv_resp_into(out: &mut BytesMut, req_id: u32, reply: &KvReply) {
+    encode_kv_resp_into_version(out, req_id, reply, VERSION);
+}
+
+/// Write a complete `KV_RESP` frame for `reply` encoded for `proto_version`.
+#[inline]
+pub fn encode_kv_resp_into_version(out: &mut BytesMut, req_id: u32, reply: &KvReply, proto_version: u16) {
     let at = begin(out, T_KV_RESP);
     out.put_u32(req_id);
-    reply.encode(out);
+    reply.encode_version(out, proto_version);
     end(out, at);
 }
 
@@ -2573,10 +2805,16 @@ pub fn encode_kv_scan_with(
 
 /// Decode a `KV_RESP` body (everything after the leading `T_KV_RESP` type byte),
 /// copying bytes out so `body` (e.g. a borrowed socket read buffer) is never retained.
-pub fn decode_kv_resp(mut body: &[u8]) -> Result<(u32, KvReply), ProtoError> {
+pub fn decode_kv_resp(body: &[u8]) -> Result<(u32, KvReply), ProtoError> {
+    decode_kv_resp_version(body, VERSION)
+}
+
+/// Decode a `KV_RESP` body encoded for `proto_version`, copying bytes out so
+/// `body` is never retained.
+pub fn decode_kv_resp_version(mut body: &[u8], proto_version: u16) -> Result<(u32, KvReply), ProtoError> {
     let entry = |b: &mut &[u8]| -> Result<Entry, ProtoError> {
         let version = take_u64_slice(b)?;
-        let time = take_u64_slice(b)?;
+        let time = take_ts_secs_slice(b, proto_version)?;
         let (raw_hdrs, _) = take_headers_slice(b)?;
         let headers = Headers::from_validated_slice(raw_hdrs);
         let value = Bytes::copy_from_slice(take_blob_slice(b)?);
@@ -2868,15 +3106,27 @@ pub fn encode_queue_resp_stored(out: &mut BytesMut, req_id: u32, queues: u16, re
 /// Write a complete `Q_RESP` frame for `reply` directly into `out`.
 #[inline]
 pub fn encode_queue_resp_into(out: &mut BytesMut, req_id: u32, reply: &QueueReply) {
+    encode_queue_resp_into_version(out, req_id, reply, VERSION);
+}
+
+/// Write a complete `Q_RESP` frame for `reply` encoded for `proto_version`.
+#[inline]
+pub fn encode_queue_resp_into_version(out: &mut BytesMut, req_id: u32, reply: &QueueReply, proto_version: u16) {
     let at = begin(out, T_Q_RESP);
     out.put_u32(req_id);
-    reply.encode(out);
+    reply.encode_version(out, proto_version);
     end(out, at);
 }
 
 /// Decode a `Q_RESP` body (everything after the leading `T_Q_RESP` type byte),
 /// copying bytes out so `body` (e.g. a borrowed socket read buffer) is never retained.
-pub fn decode_queue_resp(mut body: &[u8]) -> Result<(u32, QueueReply), ProtoError> {
+pub fn decode_queue_resp(body: &[u8]) -> Result<(u32, QueueReply), ProtoError> {
+    decode_queue_resp_version(body, VERSION)
+}
+
+/// Decode a `Q_RESP` body encoded for `proto_version`, copying bytes out so
+/// `body` is never retained.
+pub fn decode_queue_resp_version(mut body: &[u8], proto_version: u16) -> Result<(u32, QueueReply), ProtoError> {
     let id = take_u32_slice(&mut body)?;
     let reply = match take_u8_slice(&mut body)? {
         0 => QueueReply::Error { code: take_u8_slice(&mut body)?, message: take_str_slice(&mut body)?.to_owned() },
@@ -2888,7 +3138,7 @@ pub fn decode_queue_resp(mut body: &[u8]) -> Result<(u32, QueueReply), ProtoErro
             let mut messages = Vec::with_capacity(count.min(body.len() / 28));
             for _ in 0..count {
                 let seq = take_u64_slice(&mut body)?;
-                let time = take_u64_slice(&mut body)?;
+                let time = take_ts_secs_slice(&mut body, proto_version)?;
                 let deliveries = take_u32_slice(&mut body)?;
                 let subject = take_str_slice(&mut body)?.to_owned();
                 let reply_raw = take_str_slice(&mut body)?;
@@ -2910,13 +3160,15 @@ pub fn decode_queue_resp(mut body: &[u8]) -> Result<(u32, QueueReply), ProtoErro
             let count = take_u16_slice(&mut body)?;
             let mut messages = Vec::with_capacity(count.min(body.len() / 24));
             for _ in 0..count {
-                messages.push(take_peeked_slice(&mut body)?);
+                messages.push(take_peeked_slice_version(&mut body, proto_version)?);
             }
             QueueReply::Peeked { first, last, total, bytes, more, messages }
         }
         5 => {
             let present = take_u8_slice(&mut body)? != 0;
-            QueueReply::Message { message: if present { Some(take_peeked_slice(&mut body)?) } else { None } }
+            QueueReply::Message {
+                message: if present { Some(take_peeked_slice_version(&mut body, proto_version)?) } else { None },
+            }
         }
         6 => QueueReply::Deleted { deleted: take_u64_slice(&mut body)?, freed_bytes: take_u64_slice(&mut body)? },
         7 => QueueReply::Purged {
@@ -2941,9 +3193,9 @@ pub fn decode_queue_resp(mut body: &[u8]) -> Result<(u32, QueueReply), ProtoErro
     Ok((id, reply))
 }
 
-fn take_peeked_slice(body: &mut &[u8]) -> Result<PeekedMessage, ProtoError> {
+fn take_peeked_slice_version(body: &mut &[u8], proto_version: u16) -> Result<PeekedMessage, ProtoError> {
     let seq = take_u64_slice(body)?;
-    let time = take_u64_slice(body)?;
+    let time = take_ts_secs_slice(body, proto_version)?;
     let subject = take_str_slice(body)?.to_owned();
     let reply_raw = take_str_slice(body)?;
     let reply = (!reply_raw.is_empty()).then(|| reply_raw.to_owned());
@@ -3253,6 +3505,10 @@ pub fn decode_search_chunk_ref(mut raw: &[u8]) -> Result<(u32, u8, &[u8]), Proto
 
 impl Frame {
     pub fn encode(&self, out: &mut BytesMut) {
+        self.encode_version(out, VERSION);
+    }
+
+    pub fn encode_version(&self, out: &mut BytesMut, proto_version: u16) {
         match self {
             Frame::Connect(c) => {
                 let at = begin(out, T_CONNECT);
@@ -3345,7 +3601,7 @@ impl Frame {
                 op.encode(out);
                 end(out, at);
             }
-            Frame::KvResp { id, reply } => encode_kv_resp_into(out, *id, reply),
+            Frame::KvResp { id, reply } => encode_kv_resp_into_version(out, *id, reply, proto_version),
             Frame::QReq { id, queue, op } => {
                 let at = begin(out, T_Q_REQ);
                 out.put_u32(*id);
@@ -3353,7 +3609,7 @@ impl Frame {
                 op.encode(out);
                 end(out, at);
             }
-            Frame::QResp { id, reply } => encode_queue_resp_into(out, *id, reply),
+            Frame::QResp { id, reply } => encode_queue_resp_into_version(out, *id, reply, proto_version),
             Frame::SearchReq { id, body } => {
                 let at = begin(out, T_SEARCH_REQ);
                 out.put_u32(*id);
@@ -3423,19 +3679,19 @@ impl Frame {
             Frame::LockResp { id, reply } => {
                 let at = begin(out, T_LOCK_RESP);
                 out.put_u32(*id);
-                reply.encode(out);
+                reply.encode_version(out, proto_version);
                 end(out, at);
             }
             Frame::TimerReq { id, op } => {
                 let at = begin(out, T_TIMER_REQ);
                 out.put_u32(*id);
-                op.encode(out);
+                op.encode_version(out, proto_version);
                 end(out, at);
             }
             Frame::TimerResp { id, reply } => {
                 let at = begin(out, T_TIMER_RESP);
                 out.put_u32(*id);
-                reply.encode(out);
+                reply.encode_version(out, proto_version);
                 end(out, at);
             }
         }
@@ -3447,10 +3703,20 @@ impl Frame {
         out.freeze()
     }
 
+    pub fn to_bytes_version(&self, proto_version: u16) -> Bytes {
+        let mut out = BytesMut::with_capacity(64);
+        self.encode_version(&mut out, proto_version);
+        out.freeze()
+    }
+
     /// Decode a frame from its type and body (everything after the length).
     /// Version compatibility for CONNECT is checked by the server handshake
     /// so it can reply with [`ERR_VERSION`] naming both supported ranges.
-    pub fn decode(mut b: Bytes) -> Result<Frame, ProtoError> {
+    pub fn decode(b: Bytes) -> Result<Frame, ProtoError> {
+        Self::decode_version(b, VERSION)
+    }
+
+    pub fn decode_version(mut b: Bytes, proto_version: u16) -> Result<Frame, ProtoError> {
         let t = get_u8(&mut b)?;
         let frame = match t {
             T_CONNECT => {
@@ -3516,14 +3782,14 @@ impl Frame {
             T_PONG => Frame::Pong,
             T_TRACE => Frame::Trace { traceparent: get_str(&mut b)?, tracestate: get_str(&mut b)? },
             T_KV_REQ => Frame::KvReq { id: get_u32(&mut b)?, kv: get_str(&mut b)?, op: KvOp::decode(&mut b)? },
-            T_KV_RESP => Frame::KvResp { id: get_u32(&mut b)?, reply: KvReply::decode(&mut b)? },
+            T_KV_RESP => Frame::KvResp { id: get_u32(&mut b)?, reply: KvReply::decode_version(&mut b, proto_version)? },
             T_Q_REQ => Frame::QReq { id: get_u32(&mut b)?, queue: get_str(&mut b)?, op: QueueOp::decode(&mut b)? },
-            T_Q_RESP => Frame::QResp { id: get_u32(&mut b)?, reply: QueueReply::decode(&mut b)? },
+            T_Q_RESP => Frame::QResp { id: get_u32(&mut b)?, reply: QueueReply::decode_version(&mut b, proto_version)? },
             T_SEARCH_REQ => Frame::SearchReq { id: get_u32(&mut b)?, body: b },
             T_LOCK_REQ => Frame::LockReq { id: get_u32(&mut b)?, op: LockOp::decode(&mut b)? },
-            T_LOCK_RESP => Frame::LockResp { id: get_u32(&mut b)?, reply: LockReply::decode(&mut b)? },
-            T_TIMER_REQ => Frame::TimerReq { id: get_u32(&mut b)?, op: TimerOp::decode(&mut b)? },
-            T_TIMER_RESP => Frame::TimerResp { id: get_u32(&mut b)?, reply: TimerReply::decode(&mut b)? },
+            T_LOCK_RESP => Frame::LockResp { id: get_u32(&mut b)?, reply: LockReply::decode_version(&mut b, proto_version)? },
+            T_TIMER_REQ => Frame::TimerReq { id: get_u32(&mut b)?, op: TimerOp::decode_version(&mut b, proto_version)? },
+            T_TIMER_RESP => Frame::TimerResp { id: get_u32(&mut b)?, reply: TimerReply::decode_version(&mut b, proto_version)? },
             T_SEARCH_RESP => Frame::SearchResp { id: get_u32(&mut b)?, body: b },
             T_SEARCH_CHUNK => Frame::SearchChunk { id: get_u32(&mut b)?, flags: get_u8(&mut b)?, body: b },
             T_SQL_REQ => Frame::SqlReq { id: get_u32(&mut b)?, database: get_str(&mut b)?, body: get_blob(&mut b)? },
@@ -3753,7 +4019,7 @@ mod tests {
         for op in ops {
             roundtrip(Frame::KvReq { id: 9, kv: "users".into(), op });
         }
-        let entry = Entry { version: 5, time: 1700000000, headers: hdrs(), value: b("v") };
+        let entry = Entry { version: 5, time: crate::Timestamp::from_secs(1700000000), headers: hdrs(), value: b("v") };
         let replies = [
             KvReply::error(KV_CONFLICT, "version 4 expected"),
             KvReply::Value(None),
@@ -3847,7 +4113,7 @@ mod tests {
         assert!(QueueOp::decode(&mut bad.freeze()).is_err());
         let message = Delivered {
             seq: 7,
-            time: 1700000000,
+            time: crate::Timestamp::from_secs(1700000000),
             deliveries: 2,
             subject: "orders.new".into(),
             reply: Some("r.1".into()),
@@ -3856,7 +4122,7 @@ mod tests {
         };
         let peeked = PeekedMessage {
             seq: 7,
-            time: 1700000000,
+            time: crate::Timestamp::from_secs(1700000000),
             subject: "orders.new".into(),
             reply: Some("r.1".into()),
             msg_id: "msg-7".into(),
@@ -3973,7 +4239,7 @@ mod tests {
                 headers: Headers::new().with("a", "b"),
                 payload: Bytes::from_static(b"hi"),
                 delay_ms: 60_000,
-                at_ms: 0,
+                at: None,
                 sync: true,
             },
             TimerOp::Delay {
@@ -3983,7 +4249,7 @@ mod tests {
                 headers: Headers::new(),
                 payload: Bytes::new(),
                 delay_ms: 0,
-                at_ms: 1_800_000_000_000,
+                at: Some(crate::Timestamp::from_millis(1_800_000_000_000)),
                 sync: false,
             },
             TimerOp::Cancel { msg_id: "order-7".into() },
@@ -3992,7 +4258,7 @@ mod tests {
         }
         for reply in [
             TimerReply::error(KV_FULL, "full"),
-            TimerReply::Delayed { at_ms: 1_800_000_000_000, replaced: true },
+            TimerReply::Delayed { at: crate::Timestamp::from_millis(1_800_000_000_000), replaced: true },
             TimerReply::Cancelled { found: false },
         ] {
             roundtrip(Frame::TimerResp { id: 8, reply });
@@ -4004,7 +4270,7 @@ mod tests {
             headers: Headers::new(),
             payload: Bytes::from_static(b"p"),
             delay_ms: 1000,
-            at_ms: 0,
+            at: None,
             sync: false,
         };
         assert_eq!(
@@ -4013,7 +4279,7 @@ mod tests {
         );
         let cancel = TimerOp::Cancel { msg_id: "i".into() };
         assert_eq!(hex(Frame::TimerReq { id: 3, op: cancel }), "000000092f0000000302000169");
-        let delayed = TimerReply::Delayed { at_ms: 5, replaced: true };
+        let delayed = TimerReply::Delayed { at: crate::Timestamp::from_micros(5), replaced: true };
         assert_eq!(hex(Frame::TimerResp { id: 3, reply: delayed }), "0000000f300000000301000000000000000501");
     }
 
@@ -4259,8 +4525,8 @@ mod tests {
         let mut resps = BytesMut::new();
         encode_kv_resp_version(&mut resps, 1, 99);
         encode_kv_resp_not_found(&mut resps, 2);
-        encode_kv_resp_raw_value(&mut resps, 3, 55, 1234, &[], b"plain");
-        encode_kv_resp_raw_value(&mut resps, 4, 56, 1235, &raw_hdrs, b"wrapped");
+        encode_kv_resp_raw_value(&mut resps, 3, 55, crate::Timestamp::from_secs(1234), &[], b"plain");
+        encode_kv_resp_raw_value(&mut resps, 4, 56, crate::Timestamp::from_secs(1235), &raw_hdrs, b"wrapped");
         encode_kv_resp_into(&mut resps, 5, &KvReply::error(KV_MOVED, "n2"));
         encode_kv_resp_into(&mut resps, 6, &KvReply::Versions(vec![10, 11]));
         encode_kv_resp_into(
@@ -4269,7 +4535,12 @@ mod tests {
             &KvReply::Entries {
                 items: vec![(
                     Bytes::from_static(b"ek"),
-                    Entry { version: 8, time: 9, headers: headers.clone(), value: Bytes::from_static(b"ev") },
+                    Entry {
+                        version: 8,
+                        time: crate::Timestamp::from_secs(9),
+                        headers: headers.clone(),
+                        value: Bytes::from_static(b"ev"),
+                    },
                 )],
                 more: true,
             },
@@ -4278,8 +4549,24 @@ mod tests {
         let expected_resps = [
             (1, KvReply::Version(99)),
             (2, KvReply::Value(None)),
-            (3, KvReply::Value(Some(Entry { version: 55, time: 1234, headers: Headers::new(), value: Bytes::from_static(b"plain") }))),
-            (4, KvReply::Value(Some(Entry { version: 56, time: 1235, headers: headers.clone(), value: Bytes::from_static(b"wrapped") }))),
+            (
+                3,
+                KvReply::Value(Some(Entry {
+                    version: 55,
+                    time: crate::Timestamp::from_secs(1234),
+                    headers: Headers::new(),
+                    value: Bytes::from_static(b"plain"),
+                })),
+            ),
+            (
+                4,
+                KvReply::Value(Some(Entry {
+                    version: 56,
+                    time: crate::Timestamp::from_secs(1235),
+                    headers: headers.clone(),
+                    value: Bytes::from_static(b"wrapped"),
+                })),
+            ),
             (5, KvReply::error(KV_MOVED, "n2")),
             (6, KvReply::Versions(vec![10, 11])),
             (
@@ -4287,7 +4574,12 @@ mod tests {
                 KvReply::Entries {
                     items: vec![(
                         Bytes::from_static(b"ek"),
-                        Entry { version: 8, time: 9, headers, value: Bytes::from_static(b"ev") },
+                        Entry {
+                            version: 8,
+                            time: crate::Timestamp::from_secs(9),
+                            headers,
+                            value: Bytes::from_static(b"ev"),
+                        },
                     )],
                     more: true,
                 },
@@ -4574,7 +4866,7 @@ mod tests {
 
         let delivered = Delivered {
             seq: 9,
-            time: 1700000000,
+            time: crate::Timestamp::from_secs(1700000000),
             deliveries: 2,
             subject: "orders.paid".into(),
             reply: Some("r.1".into()),
@@ -4614,7 +4906,7 @@ mod tests {
     #[test]
     fn kv_event_headers_roundtrip() {
         let mut h = Headers::new().with(CONTENT_TYPE, "application/json");
-        insert_kv_event_headers(&mut h, "users", b"users/42", KvEventOp::Put, 7, 1700000001234);
+        insert_kv_event_headers(&mut h, "users", b"users/42", KvEventOp::Put, 7, 1700000001);
         assert_eq!(h.validate(), Ok(()));
         assert_eq!(h.get(CONTENT_TYPE), Some("application/json"));
         assert_eq!(h.get(KEY_HEADER), Some("users/42"));
@@ -4624,21 +4916,22 @@ mod tests {
         assert_eq!(ev.key_str(), Some("users/42"));
         assert_eq!(ev.op, KvEventOp::Put);
         assert_eq!(ev.version, 7);
-        assert_eq!(ev.time, 1700000001234);
+        assert_eq!(ev.time, crate::Timestamp::from_secs(1700000001));
 
-        // Non-UTF-8 / control-char binary key uses ldp-key-base64.
+        // Non-UTF-8 / control-char binary key uses ldp-key-base64; microsecond integer emits RFC 3339.
         let bin = b"\x00\xff\nbin";
         let mut h2 = Headers::new();
-        insert_kv_event_headers(&mut h2, "raw", bin, KvEventOp::Expire, 9, 1700000005678);
+        insert_kv_event_headers(&mut h2, "raw", bin, KvEventOp::Expire, 9, 1_700_000_005_123_456);
         assert_eq!(h2.validate(), Ok(()));
         assert_eq!(h2.get(KEY_HEADER), None);
         assert!(h2.get(KEY_BASE64_HEADER).is_some());
+        assert_eq!(h2.get(TIME_HEADER), Some("2023-11-14T22:13:25.123456Z"));
         let ev2 = KvEvent::from_headers(&h2).unwrap();
         assert_eq!(ev2.kv, "raw");
         assert_eq!(ev2.key.as_ref(), bin);
         assert_eq!(ev2.op, KvEventOp::Expire);
         assert_eq!(ev2.version, 9);
-        assert_eq!(ev2.time, 1700000005678);
+        assert_eq!(ev2.time, crate::Timestamp::from_micros(1_700_000_005_123_456));
     }
 
     #[test]
@@ -4657,7 +4950,7 @@ mod tests {
                     token: 12,
                     write: true,
                     owner: "worker-1".into(),
-                    since: 1_700_000_000_000,
+                    since: crate::Timestamp::from_secs(1_700_000_000),
                     lease_left_ms: 14_500,
                     session: 99,
                 }],
@@ -4702,5 +4995,123 @@ mod tests {
             Frame::decode(buf.freeze().slice(4..)).unwrap(),
             Frame::Trace { traceparent: tp.into(), tracestate: String::new() }
         );
+    }
+
+    #[test]
+    fn timestamps_round_trip_across_v20_and_v21() {
+        let ts_us = crate::Timestamp::from_micros(1_700_000_000_123_456);
+        let ts_ms = crate::Timestamp::from_millis(1_700_000_000_123);
+        let ts_s = crate::Timestamp::from_secs(1_700_000_000);
+
+        // KV Entry: raw encoder and KvReply.
+        let mut raw = BytesMut::new();
+        encode_kv_resp_raw_value_version(&mut raw, 1, 9, ts_us, &[], b"v", 21);
+        let (_, r21) = decode_kv_resp_version(&raw[5..], 21).unwrap();
+        match r21 {
+            KvReply::Value(Some(e)) => assert_eq!(e.time, ts_us),
+            other => panic!("unexpected {other:?}"),
+        }
+        raw.clear();
+        encode_kv_resp_raw_value_version(&mut raw, 1, 9, ts_us, &[], b"v", 20);
+        let (_, r20) = decode_kv_resp_version(&raw[5..], 20).unwrap();
+        match r20 {
+            KvReply::Value(Some(e)) => assert_eq!(e.time, ts_s),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Delivered & PeekedMessage.
+        let del = Delivered {
+            seq: 1,
+            time: ts_us,
+            deliveries: 1,
+            subject: "s".into(),
+            reply: None,
+            headers: Headers::new(),
+            payload: Bytes::from_static(b"x"),
+        };
+        let mut qbuf = BytesMut::new();
+        encode_queue_resp_into_version(&mut qbuf, 2, &QueueReply::Messages { missed: None, messages: vec![del.clone()] }, 21);
+        match decode_queue_resp_version(&qbuf[5..], 21).unwrap().1 {
+            QueueReply::Messages { messages, .. } => assert_eq!(messages[0].time, ts_us),
+            other => panic!("unexpected {other:?}"),
+        }
+        qbuf.clear();
+        encode_queue_resp_into_version(&mut qbuf, 2, &QueueReply::Messages { missed: None, messages: vec![del] }, 20);
+        match decode_queue_resp_version(&qbuf[5..], 20).unwrap().1 {
+            QueueReply::Messages { messages, .. } => assert_eq!(messages[0].time, ts_s),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let peek = PeekedMessage {
+            seq: 3,
+            time: ts_us,
+            subject: "s".into(),
+            reply: None,
+            msg_id: "m".into(),
+            headers: Headers::new(),
+            payload: Bytes::new(),
+        };
+        for ver in [21u16, 20u16] {
+            let expected = if ver == 21 { ts_us } else { ts_s };
+            let raw_f = Frame::QResp { id: 4, reply: QueueReply::Message { message: Some(peek.clone()) } }.to_bytes_version(ver);
+            match Frame::decode_version(raw_f.slice(4..), ver).unwrap() {
+                Frame::QResp { reply: QueueReply::Message { message: Some(m) }, .. } => assert_eq!(m.time, expected),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        // LockHolderInfo.
+        let lock_f = Frame::LockResp {
+            id: 5,
+            reply: LockReply::List(vec![LockInfo {
+                name: "l".into(),
+                holders: vec![LockHolderInfo {
+                    token: 1,
+                    write: true,
+                    owner: "o".into(),
+                    since: ts_us,
+                    lease_left_ms: 5000,
+                    session: 0,
+                }],
+                waiting: 0,
+                max_writers: 1,
+            }]),
+        };
+        for ver in [21u16, 20u16] {
+            let expected = if ver == 21 { ts_us } else { ts_s };
+            let raw_l = lock_f.to_bytes_version(ver);
+            match Frame::decode_version(raw_l.slice(4..), ver).unwrap() {
+                Frame::LockResp { reply: LockReply::List(l), .. } => assert_eq!(l[0].holders[0].since, expected),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        // TimerOp::Delay & TimerReply::Delayed.
+        let top = Frame::TimerReq {
+            id: 6,
+            op: TimerOp::Delay {
+                subject: "s".into(),
+                reply: None,
+                msg_id: String::new(),
+                headers: Headers::new(),
+                payload: Bytes::new(),
+                delay_ms: 0,
+                at: Some(ts_us),
+                sync: false,
+            },
+        };
+        for ver in [21u16, 20u16] {
+            let expected = if ver == 21 { ts_us } else { ts_ms };
+            let raw_t = top.to_bytes_version(ver);
+            match Frame::decode_version(raw_t.slice(4..), ver).unwrap() {
+                Frame::TimerReq { op: TimerOp::Delay { at, .. }, .. } => assert_eq!(at, Some(expected)),
+                other => panic!("unexpected {other:?}"),
+            }
+            let rtop = Frame::TimerResp { id: 6, reply: TimerReply::Delayed { at: ts_us, replaced: false } }.to_bytes_version(ver);
+            match Frame::decode_version(rtop.slice(4..), ver).unwrap() {
+                Frame::TimerResp { reply: TimerReply::Delayed { at, .. }, .. } => assert_eq!(at, expected),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
     }
 }

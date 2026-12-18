@@ -325,6 +325,13 @@ impl ToSqlParam for jiff::Timestamp {
 #[cfg(feature = "jiff")]
 impl SqlParamFor<tags::TimestampTzTag> for jiff::Timestamp {}
 
+impl ToSqlParam for crate::Timestamp {
+    fn to_sql_value(&self) -> Result<SqlValue, Error> {
+        Ok(SqlValue::TimestampTz(self.as_micros()))
+    }
+}
+impl SqlParamFor<tags::TimestampTzTag> for crate::Timestamp {}
+
 #[cfg(feature = "json")]
 impl ToSqlParam for serde_json::Value {
     fn to_sql_value(&self) -> Result<SqlValue, Error> {
@@ -591,6 +598,16 @@ impl FromSqlValue for jiff::Timestamp {
             SqlValue::TimestampTz(us) | SqlValue::Timestamp(us) => {
                 jiff::Timestamp::from_microsecond(us).map_err(|e| Error::Invalid(format!("invalid timestamptz: {e}")))
             }
+            SqlValue::Text(s) => s.parse().map_err(|e| Error::Invalid(format!("invalid timestamptz '{s}': {e}"))),
+            other => Err(Error::Invalid(format!("expected timestamptz, got {other:?}"))),
+        }
+    }
+}
+
+impl FromSqlValue for crate::Timestamp {
+    fn from_sql_value(value: SqlValue) -> Result<Self, Error> {
+        match value {
+            SqlValue::TimestampTz(us) | SqlValue::Timestamp(us) => Ok(Self::from_micros(us)),
             SqlValue::Text(s) => s.parse().map_err(|e| Error::Invalid(format!("invalid timestamptz '{s}': {e}"))),
             other => Err(Error::Invalid(format!("expected timestamptz, got {other:?}"))),
         }
@@ -1915,6 +1932,18 @@ mod tests {
         assert_eq!(String::from_sql_value(SqlValue::Date(19_782)).unwrap(), "2024-02-29");
         assert_eq!(String::from_sql_value(SqlValue::Timestamp(-500_000)).unwrap(), "1969-12-31T23:59:59.5");
         assert_eq!(String::from_sql_value(SqlValue::TimestampTz(123_400)).unwrap(), "1970-01-01T00:00:00.1234Z");
+    }
+
+    #[test]
+    fn timestamp_binary_roundtrip() {
+        let ts: crate::Timestamp = "2026-12-18T15:00:00.123456Z".parse().unwrap();
+        let v = ts.to_sql_value().unwrap();
+        assert_eq!(v, SqlValue::TimestampTz(ts.as_micros()));
+        assert_eq!(crate::Timestamp::from_sql_value(v).unwrap(), ts);
+        assert_eq!(
+            crate::Timestamp::from_sql_value(SqlValue::Text("2026-12-18T15:00:00.123456Z".into())).unwrap(),
+            ts
+        );
     }
 
     #[cfg(feature = "jiff")]

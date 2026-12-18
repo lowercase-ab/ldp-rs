@@ -205,8 +205,8 @@ impl CollectionSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CollectionInfo {
     pub name: String,
-    /// Creation time as Unix seconds.
-    pub created: u64,
+    /// UTC creation timestamp.
+    pub created_at: crate::Timestamp,
     pub fields: Vec<FieldSpec>,
     pub documents: u64,
     pub segments: u32,
@@ -361,6 +361,11 @@ impl From<&str> for SearchParam {
 impl From<String> for SearchParam {
     fn from(v: String) -> Self {
         SearchParam::String(v)
+    }
+}
+impl From<crate::Timestamp> for SearchParam {
+    fn from(v: crate::Timestamp) -> Self {
+        SearchParam::String(v.to_string())
     }
 }
 impl<T: Into<SearchParam>> From<Vec<T>> for SearchParam {
@@ -1105,6 +1110,10 @@ impl SearchReply {
     }
 
     pub fn encode(&self) -> Bytes {
+        self.encode_version(crate::proto::VERSION)
+    }
+
+    pub fn encode_version(&self, proto_version: u16) -> Bytes {
         let cap = match self {
             SearchReply::Error(e) => 16 + e.message.len(),
             SearchReply::Collections(cols) => cols.len().saturating_mul(64).saturating_add(16).min(1024 * 1024),
@@ -1140,11 +1149,15 @@ impl SearchReply {
                 .min(4 * 1024 * 1024),
         };
         let mut buf = BytesMut::with_capacity(cap);
-        self.encode_into(&mut buf);
+        self.encode_into_version(&mut buf, proto_version);
         buf.freeze()
     }
 
     pub fn encode_into(&self, buf: &mut BytesMut) {
+        self.encode_into_version(buf, crate::proto::VERSION);
+    }
+
+    pub fn encode_into_version(&self, buf: &mut BytesMut, proto_version: u16) {
         match self {
             SearchReply::Error(e) => {
                 buf.put_u8(REPLY_ERROR);
@@ -1155,12 +1168,12 @@ impl SearchReply {
                 buf.put_u8(REPLY_COLLECTIONS);
                 put_varuint(buf, cols.len() as u32);
                 for c in cols {
-                    put_collection_info(buf, c);
+                    put_collection_info(buf, c, proto_version);
                 }
             }
             SearchReply::Collection(c) => {
                 buf.put_u8(REPLY_COLLECTION);
-                put_collection_info(buf, c);
+                put_collection_info(buf, c, proto_version);
             }
             SearchReply::Ensured { outcome, collection } => {
                 buf.put_u8(REPLY_ENSURED);
@@ -1170,7 +1183,7 @@ impl SearchReply {
                     ResourceOutcome::Unchanged => 2,
                 };
                 buf.put_u8(code);
-                put_collection_info(buf, collection);
+                put_collection_info(buf, collection, proto_version);
             }
             SearchReply::Deleted { deleted } => {
                 buf.put_u8(REPLY_DELETED);
@@ -1246,7 +1259,11 @@ impl SearchReply {
         }
     }
 
-    pub fn decode(mut data: Bytes) -> Result<Self, ProtoError> {
+    pub fn decode(data: Bytes) -> Result<Self, ProtoError> {
+        Self::decode_version(data, crate::proto::VERSION)
+    }
+
+    pub fn decode_version(mut data: Bytes, proto_version: u16) -> Result<Self, ProtoError> {
         let tag = get_u8(&mut data)?;
         let reply = match tag {
             REPLY_ERROR => {
@@ -1258,11 +1275,11 @@ impl SearchReply {
                 let n = get_varuint(&mut data)? as usize;
                 let mut cols = Vec::with_capacity(n.min(data.remaining() / 32).min(256));
                 for _ in 0..n {
-                    cols.push(get_collection_info(&mut data)?);
+                    cols.push(get_collection_info(&mut data, proto_version)?);
                 }
                 SearchReply::Collections(cols)
             }
-            REPLY_COLLECTION => SearchReply::Collection(get_collection_info(&mut data)?),
+            REPLY_COLLECTION => SearchReply::Collection(get_collection_info(&mut data, proto_version)?),
             REPLY_ENSURED => {
                 let outcome = match get_u8(&mut data)? {
                     0 => ResourceOutcome::Created,
@@ -1270,7 +1287,7 @@ impl SearchReply {
                     2 => ResourceOutcome::Unchanged,
                     _ => return Err(ProtoError::Invalid("unknown ensure outcome")),
                 };
-                let collection = get_collection_info(&mut data)?;
+                let collection = get_collection_info(&mut data, proto_version)?;
                 SearchReply::Ensured { outcome, collection }
             }
             REPLY_DELETED => SearchReply::Deleted { deleted: get_u8(&mut data)? != 0 },
@@ -1585,9 +1602,29 @@ fn get_field_specs(data: &mut Bytes, depth: u8) -> Result<Vec<FieldSpec>, ProtoE
     Ok(out)
 }
 
-fn put_collection_info(buf: &mut BytesMut, c: &CollectionInfo) {
+/// Normalize mesh-decoded timestamps inside a [`SearchReply`] across the
+/// `67 -> 68` format cutover.
+pub fn normalize_transition_search_reply(reply: &mut SearchReply) {
+    match reply {
+        SearchReply::Collections(cols) => {
+            for c in cols {
+                c.created_at = crate::proto::normalize_transition_secs_ts(c.created_at);
+            }
+        }
+        SearchReply::Collection(c) | SearchReply::Ensured { collection: c, .. } => {
+            c.created_at = crate::proto::normalize_transition_secs_ts(c.created_at);
+        }
+        _ => {}
+    }
+}
+
+fn put_collection_info(buf: &mut BytesMut, c: &CollectionInfo, proto_version: u16) {
     put_vstr(buf, &c.name);
-    buf.put_u64(c.created);
+    if proto_version >= crate::proto::VERSION_TIMESTAMPS_US {
+        buf.put_i64(c.created_at.as_micros());
+    } else {
+        buf.put_u64(c.created_at.as_secs().max(0) as u64);
+    }
     put_field_specs(buf, &c.fields);
     buf.put_u64(c.documents);
     buf.put_u32(c.segments);
@@ -1598,10 +1635,17 @@ fn put_collection_info(buf: &mut BytesMut, c: &CollectionInfo) {
     put_opt_vstr(buf, c.unfit_example.as_deref());
 }
 
-fn get_collection_info(data: &mut Bytes) -> Result<CollectionInfo, ProtoError> {
+fn get_collection_info(data: &mut Bytes, proto_version: u16) -> Result<CollectionInfo, ProtoError> {
+    let name = get_vstr(data)?;
+    let raw_created = get_u64(data)?;
+    let created_at = if proto_version >= crate::proto::VERSION_TIMESTAMPS_US {
+        crate::Timestamp::from_micros(raw_created as i64)
+    } else {
+        crate::proto::timestamp_from_secs_or_us(raw_created)
+    };
     Ok(CollectionInfo {
-        name: get_vstr(data)?,
-        created: get_u64(data)?,
+        name,
+        created_at,
         fields: get_field_specs(data, 0)?,
         documents: get_u64(data)?,
         segments: get_u32(data)?,
@@ -2196,7 +2240,7 @@ mod tests {
 
         let live = CollectionInfo {
             name: "products".into(),
-            created: 1,
+            created_at: crate::Timestamp::from_secs(1),
             fields: vec![
                 FieldSpec::new("meta", "json").fields([
                     FieldSpec::new("a", "int"),
@@ -2242,5 +2286,33 @@ mod tests {
         assert!(!remove_only.reindex_required);
         assert_eq!(remove_only.removed.len(), 1);
         assert_eq!(remove_only.unchanged, vec!["meta", "price", "title"]);
+    }
+
+    #[test]
+    fn collection_info_round_trips_v20_and_v21() {
+        let ts = crate::Timestamp::from_micros(1_700_000_000_123_456);
+        let col = CollectionInfo {
+            name: "items".into(),
+            created_at: ts,
+            fields: vec![FieldSpec::new("title", "text")],
+            documents: 5,
+            segments: 1,
+            index_bytes: 64,
+            schema_version: 2,
+            reindexing: false,
+            unfit_documents: 0,
+            unfit_example: None,
+        };
+        let reply = SearchReply::Collection(col);
+        let bytes_v21 = reply.encode_version(21);
+        match SearchReply::decode_version(bytes_v21, 21).unwrap() {
+            SearchReply::Collection(c) => assert_eq!(c.created_at, ts),
+            other => panic!("unexpected {other:?}"),
+        }
+        let bytes_v20 = reply.encode_version(20);
+        match SearchReply::decode_version(bytes_v20, 20).unwrap() {
+            SearchReply::Collection(c) => assert_eq!(c.created_at, crate::Timestamp::from_secs(1_700_000_000)),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 }

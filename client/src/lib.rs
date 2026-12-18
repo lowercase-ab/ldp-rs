@@ -48,6 +48,7 @@ pub mod skill;
 pub mod sqlwire;
 #[cfg(feature = "testing")]
 pub mod testing;
+pub mod timestamp;
 pub mod typed;
 #[cfg(feature = "workflows")]
 pub mod workflows;
@@ -55,6 +56,8 @@ pub mod workflows;
 mod queuecheck;
 #[cfg(any(feature = "actors", feature = "workflows"))]
 pub(crate) use queuecheck::check_queue_for;
+
+pub use timestamp::{ParseTimestampError, Timestamp};
 
 pub use ldp_client_macros::{
     migrations, query, query_as, query_file, query_file_as, query_file_scalar, query_scalar,
@@ -636,6 +639,7 @@ struct LiveConn {
     written_seq: AtomicU64,
     flushed_notify: tokio::sync::Notify,
     closed: AtomicBool,
+    protocol_version: u16,
     supports_trace: bool,
     next_id: Arc<AtomicU32>,
     kv_pending: [Mutex<FxHashMap<u32, oneshot::Sender<Result<KvReply, Error>>>>; 16],
@@ -645,13 +649,14 @@ struct LiveConn {
 }
 
 impl LiveConn {
-    fn new(wr: OwnedWriteHalf, next_id: Arc<AtomicU32>, supports_trace: bool) -> Arc<LiveConn> {
+    fn new(wr: OwnedWriteHalf, next_id: Arc<AtomicU32>, protocol_version: u16, supports_trace: bool) -> Arc<LiveConn> {
         Arc::new(LiveConn {
             wr: tokio::sync::Mutex::new(WriteState { wr, scratch: BytesMut::with_capacity(64 * 1024) }),
             out: Mutex::new(LiveOut { buf: BytesMut::with_capacity(64 * 1024), enqueue_seq: 0 }),
             written_seq: AtomicU64::new(0),
             flushed_notify: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
+            protocol_version,
             supports_trace,
             next_id,
             kv_pending: std::array::from_fn(|_| Mutex::new(FxHashMap::default())),
@@ -943,7 +948,7 @@ impl LiveConn {
         let Some(waiter) = self.search_pending[(id as usize) & 15].lock().remove(&id) else {
             return;
         };
-        let reply = searchwire::SearchReply::decode(Bytes::copy_from_slice(body_slice));
+        let reply = searchwire::SearchReply::decode_version(Bytes::copy_from_slice(body_slice), self.protocol_version);
         let _ = waiter.tx.send(reply);
     }
 
@@ -959,7 +964,7 @@ impl LiveConn {
                     if (flags & searchwire::SEARCH_CHUNK_FINAL) != 0 {
                         let waiter = map.remove(&id).unwrap();
                         let full = waiter.chunks.unwrap_or_default().freeze();
-                        Some((waiter.tx, searchwire::SearchReply::decode(full)))
+                        Some((waiter.tx, searchwire::SearchReply::decode_version(full, self.protocol_version)))
                     } else {
                         None
                     }
@@ -2502,10 +2507,6 @@ impl Client {
         payload: impl Into<Bytes>,
         opts: DelayOptions,
     ) -> Result<Delayed, Error> {
-        let at_ms = opts
-            .at
-            .map(|t| t.duration_since(std::time::UNIX_EPOCH).map_or(1, |d| (d.as_millis() as u64).max(1)))
-            .unwrap_or(0);
         let op = TimerOp::Delay {
             subject: subject.to_string(),
             reply: opts.reply,
@@ -2513,11 +2514,11 @@ impl Client {
             headers: opts.headers,
             payload: payload.into(),
             delay_ms: whole_ms("delay", opts.delay)?,
-            at_ms,
+            at: opts.at,
             sync: opts.sync,
         };
         match self.timer_request(op).await? {
-            TimerReply::Delayed { at_ms, replaced } => Ok(Delayed { at_ms, replaced }),
+            TimerReply::Delayed { at, replaced } => Ok(Delayed { at, replaced }),
             _ => Err(Error::Invalid("unexpected reply".into())),
         }
     }
@@ -4693,7 +4694,7 @@ async fn drain(
                 {
                     proto::encode_trace_into(&mut batch, &tc.traceparent, tc.tracestate.as_deref().unwrap_or(""));
                 }
-                Frame::TimerReq { id: req_id, op }.encode(&mut batch);
+                Frame::TimerReq { id: req_id, op }.encode_version(&mut batch, live.protocol_version);
             }
             Cmd::Search { body, trace, tx } => {
                 let req_id = next_req_id(&live.next_id);
@@ -4793,10 +4794,11 @@ async fn session(
     let info = shared.info.load();
     let max_frame = info.as_ref().map_or(proto::DEFAULT_MAX_PAYLOAD, |c| c.max_payload) as usize
         + proto::FRAME_OVERHEAD;
+    let protocol_version = info.as_ref().map_or(proto::VERSION, |c| c.version);
     let supports_trace = info.as_ref().is_some_and(|c| c.features & proto::FEAT_TRACE != 0);
     let (mut rd, wr) = stream.into_split();
     let next_id = Arc::new(AtomicU32::new(0));
-    let live = LiveConn::new(wr, next_id, supports_trace);
+    let live = LiveConn::new(wr, next_id, protocol_version, supports_trace);
     let flushes: Mutex<VecDeque<oneshot::Sender<()>>> = Mutex::new(VecDeque::new());
     // Requests waiting for their answer; dropped (and so failed) with the session.
     let queue_requests: Mutex<FxHashMap<u32, Pending>> = Mutex::new(FxHashMap::default());
@@ -4851,7 +4853,7 @@ async fn session(
                 Err(_) => return SessionEnd::Lost,
             } {
                 if buf[4] == proto::T_KV_RESP {
-                    match proto::decode_kv_resp(&buf[5..4 + len]) {
+                    match proto::decode_kv_resp_version(&buf[5..4 + len], live.protocol_version) {
                         Ok((id, reply)) => live.complete_kv(id, reply),
                         Err(_) => return SessionEnd::Lost,
                     }
@@ -4859,7 +4861,7 @@ async fn session(
                     continue;
                 }
                 if buf[4] == proto::T_Q_RESP {
-                    match proto::decode_queue_resp(&buf[5..4 + len]) {
+                    match proto::decode_queue_resp_version(&buf[5..4 + len], live.protocol_version) {
                         Ok((id, reply)) => live.complete_queue(id, reply),
                         Err(_) => return SessionEnd::Lost,
                     }
@@ -4905,7 +4907,7 @@ async fn session(
                 let Ok(Some(body)) = proto::split_frame(&mut buf, max_frame) else {
                     return SessionEnd::Lost;
                 };
-                let Ok(frame) = Frame::decode(body) else {
+                let Ok(frame) = Frame::decode_version(body, live.protocol_version) else {
                     return SessionEnd::Lost;
                 };
                 match frame {
@@ -5410,7 +5412,7 @@ pub struct DelayOptions {
     /// Publish this long after the cluster has it (ignored with `at`).
     pub delay: Duration,
     /// Publish at this time instead.
-    pub at: Option<std::time::SystemTime>,
+    pub at: Option<Timestamp>,
     /// Replaces a delayed message waiting with this id; also its id when sent.
     pub msg_id: String,
     pub headers: proto::Headers,
@@ -5419,11 +5421,18 @@ pub struct DelayOptions {
     pub sync: bool,
 }
 
+impl DelayOptions {
+    pub fn at(mut self, at: impl Into<Timestamp>) -> Self {
+        self.at = Some(at.into());
+        self
+    }
+}
+
 /// A delayed message kept ([`Client::publish_delayed`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Delayed {
-    /// When it goes out (ms since the epoch).
-    pub at_ms: u64,
+    /// When it goes out.
+    pub at: Timestamp,
     /// It replaced a message waiting with its id.
     pub replaced: bool,
 }
@@ -5845,7 +5854,7 @@ mod connect_order_tests {
 
         let e = Entry {
             version: 1,
-            time: 0,
+            time: Timestamp::UNIX_EPOCH,
             headers: Headers::new(),
             value: Bytes::from_static(br#"{"n":7}"#),
         };
@@ -5853,7 +5862,7 @@ mod connect_order_tests {
 
         let d = Delivered {
             seq: 1,
-            time: 0,
+            time: Timestamp::UNIX_EPOCH,
             deliveries: 1,
             subject: "s".into(),
             reply: None,

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// The newest protocol version spoken here (`ldp_client::proto::VERSION`).
-pub const VERSION: u16 = 20;
+pub const VERSION: u16 = 21;
 /// The oldest protocol version spoken here (`ldp_client::proto::MIN_VERSION`).
 pub const MIN_VERSION: u16 = 19;
 
