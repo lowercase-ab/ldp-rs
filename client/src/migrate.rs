@@ -363,39 +363,28 @@ pub fn hash_sql_pair(up: &[u8], down: &[u8]) -> String {
 }
 
 /// Load a folder of paired `.up.sql` / `.down.sql` migrations at runtime.
+///
+/// Subfolders are walked recursively, so migrations can be grouped however
+/// suits the project (`2025/`, `old/`, `billing/`, ...). Only the file name
+/// matters: the ID is the name without `.up.sql` / `.down.sql` and the
+/// checksum covers the file bytes, so moving a file between folders keeps its
+/// history. Each pair must sit in one folder, an ID may appear only once in
+/// the whole tree, and names starting with `.` (files or folders) are skipped.
 pub fn load_sql_dir(dir: impl AsRef<Path>) -> Result<Vec<Migration>> {
     let dir = dir.as_ref();
-    let entries = fs::read_dir(dir)
-        .map_err(|e| MigrateError::Invalid(format!("cannot read migrations directory '{}': {e}", dir.display())))?;
-
     let mut ups: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut downs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut visited = Vec::new();
+    collect_sql_files(dir, dir, &mut ups, &mut downs, &mut visited)?;
 
-    for entry in entries {
-        let entry = entry.map_err(|e| MigrateError::Invalid(format!("reading '{}': {e}", dir.display())))?;
-        let path = entry.path();
-        if path.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') {
-            continue;
-        }
-        if let Some(id) = name.strip_suffix(".up.sql") {
-            if id.is_empty() {
-                return Err(MigrateError::Invalid(format!("empty migration id for '{name}'")));
-            }
-            ups.insert(id.to_string(), path);
-        } else if let Some(id) = name.strip_suffix(".down.sql") {
-            if id.is_empty() {
-                return Err(MigrateError::Invalid(format!("empty migration id for '{name}'")));
-            }
-            downs.insert(id.to_string(), path);
-        } else if name.ends_with(".sql") {
+    for (id, up) in &ups {
+        if let Some(down) = downs.get(id)
+            && up.parent() != down.parent()
+        {
             return Err(MigrateError::Invalid(format!(
-                "SQL migration '{name}' must come in paired '<id>.up.sql' and '<id>.down.sql' files"
+                "SQL migration '{id}' must keep '{}' and '{}' in the same folder",
+                rel_display(dir, up),
+                rel_display(dir, down)
             )));
         }
     }
@@ -429,6 +418,71 @@ pub fn load_sql_dir(dir: impl AsRef<Path>) -> Result<Vec<Migration>> {
     Ok(out)
 }
 
+fn rel_display(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root).unwrap_or(path).display().to_string()
+}
+
+/// Recursively collect `<id>.up.sql` / `<id>.down.sql` files under `dir`,
+/// skipping dot-names and symlinked folders already walked (loop guard).
+fn collect_sql_files(
+    root: &Path,
+    dir: &Path,
+    ups: &mut BTreeMap<String, PathBuf>,
+    downs: &mut BTreeMap<String, PathBuf>,
+    visited: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let canon = fs::canonicalize(dir)
+        .map_err(|e| MigrateError::Invalid(format!("cannot read migrations directory '{}': {e}", dir.display())))?;
+    if visited.contains(&canon) {
+        return Ok(());
+    }
+    visited.push(canon);
+    let entries = fs::read_dir(dir)
+        .map_err(|e| MigrateError::Invalid(format!("cannot read migrations directory '{}': {e}", dir.display())))?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| MigrateError::Invalid(format!("reading '{}': {e}", dir.display())))?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            collect_sql_files(root, &path, ups, downs, visited)?;
+            continue;
+        }
+        let (id, map) = if let Some(id) = name.strip_suffix(".up.sql") {
+            (id, &mut *ups)
+        } else if let Some(id) = name.strip_suffix(".down.sql") {
+            (id, &mut *downs)
+        } else if name.ends_with(".sql") {
+            return Err(MigrateError::Invalid(format!(
+                "SQL migration '{}' must come in paired '<id>.up.sql' and '<id>.down.sql' files",
+                rel_display(root, &path)
+            )));
+        } else {
+            continue;
+        };
+        if id.is_empty() {
+            return Err(MigrateError::Invalid(format!("empty migration id for '{}'", rel_display(root, &path))));
+        }
+        if let Some(prev) = map.get(id) {
+            return Err(MigrateError::Invalid(format!(
+                "duplicate migration file '{name}': '{}' and '{}'",
+                rel_display(root, prev),
+                rel_display(root, &path)
+            )));
+        }
+        map.insert(id.to_string(), path);
+    }
+    Ok(())
+}
 /// Returns `true` if `sql` contains at least one non-whitespace token outside `--`
 /// and nested `/* ... */` comments (so comment-only no-op `.down.sql` files don't send empty SQL).
 fn has_sql_statements(sql: &str) -> bool {

@@ -487,6 +487,13 @@ impl SimHarness {
         &self.http_url
     }
 
+    /// The web UI on the simulator's HTTP port: open it in a browser to look
+    /// at and change the data (SQL editor, key-values, queues, search). No
+    /// sign-in.
+    pub fn ui_url(&self) -> String {
+        format!("{}/", self.http_url.trim_end_matches('/'))
+    }
+
     pub fn sim_url(&self) -> &str {
         &self.sim_url
     }
