@@ -1,6 +1,6 @@
 [package]
 name = "ldp-wire"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 description = "The pieces of the ldp client protocol that build tools share: pinned TLS, connection strings, and a blocking one-shot request"
 license.workspace = true
