@@ -392,6 +392,71 @@ impl Headers {
         self.0.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
     }
 
+    /// Append a system header only if the header list stays within
+    /// [`MAX_HEADERS`] and [`MAX_HEADERS_SIZE`], truncating `value` on a UTF-8
+    /// character boundary if needed (or skipping if the name alone won't fit).
+    pub fn push_system_bounded(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        if self.0.len() >= MAX_HEADERS {
+            return;
+        }
+        let name = name.into();
+        if name.is_empty() || name.len() > 255 {
+            return;
+        }
+        let used = self.encoded_len();
+        let overhead = 4 + name.len();
+        if used.saturating_add(overhead) > MAX_HEADERS_SIZE {
+            return;
+        }
+        let avail = MAX_HEADERS_SIZE - used - overhead;
+        let mut value = value.into();
+        if value.len() > avail {
+            let mut end = avail;
+            while end > 0 && !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            value.truncate(end);
+        }
+        self.0.push((name, value));
+    }
+
+    /// Set a system header within [`MAX_HEADERS`] and [`MAX_HEADERS_SIZE`],
+    /// replacing any existing header with the same name and dropping trailing
+    /// non-system (`!ldp-*`) headers if needed to make room.
+    pub fn set_system_bounded(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        let name = name.into();
+        self.remove(&name);
+        if name.is_empty() || name.len() > 255 || !name.bytes().all(|b| b.is_ascii_graphic() && b != b':') {
+            return;
+        }
+        if self.0.len() >= MAX_HEADERS {
+            let Some(pos) = self.0.iter().rposition(|(n, _)| !n.to_ascii_lowercase().starts_with("ldp-")) else {
+                return;
+            };
+            self.0.remove(pos);
+        }
+        let mut value = value.into();
+        while self.encoded_len().saturating_add(4 + name.len() + value.len()) > MAX_HEADERS_SIZE {
+            let Some(pos) = self.0.iter().rposition(|(n, _)| !n.to_ascii_lowercase().starts_with("ldp-")) else {
+                break;
+            };
+            self.0.remove(pos);
+        }
+        let overhead = self.encoded_len().saturating_add(4 + name.len());
+        if overhead > MAX_HEADERS_SIZE {
+            return;
+        }
+        let avail = MAX_HEADERS_SIZE - overhead;
+        if value.len() > avail {
+            let mut end = avail;
+            while end > 0 && !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            value.truncate(end);
+        }
+        self.0.push((name, value));
+    }
+
     /// The first value of `name`.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.0.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
@@ -1092,7 +1157,7 @@ impl KvReply {
 }
 
 fn put_bytes(out: &mut BytesMut, b: &[u8]) {
-    debug_assert!(b.len() <= u16::MAX as usize);
+    let b = &b[..b.len().min(u16::MAX as usize)];
     out.put_u16(b.len() as u16);
     out.put_slice(b);
 }
@@ -1141,8 +1206,9 @@ pub fn get_reply(b: &mut Bytes) -> Result<Option<String>, ProtoError> {
 }
 
 pub fn put_headers(out: &mut BytesMut, headers: &Headers) {
-    out.put_u16(headers.0.len() as u16);
-    for (name, value) in &headers.0 {
+    let items = &headers.0[..headers.0.len().min(u16::MAX as usize)];
+    out.put_u16(items.len() as u16);
+    for (name, value) in items {
         put_str(out, name);
         put_str(out, value);
     }
@@ -1188,6 +1254,7 @@ impl KvOp {
             }
             KvOp::Batch { items, sync } => {
                 out.put_u8(if *sync { 6 | OP_SYNC } else { 6 });
+                let items = &items[..items.len().min(u16::MAX as usize)];
                 out.put_u16(items.len() as u16);
                 for item in items {
                     put_str(out, &item.kv);
@@ -1268,6 +1335,7 @@ impl KvReply {
             }
             KvReply::Versions(versions) => {
                 out.put_u8(3);
+                let versions = &versions[..versions.len().min(u16::MAX as usize)];
                 out.put_u16(versions.len() as u16);
                 versions.iter().for_each(|v| out.put_u64(*v));
             }
@@ -1566,17 +1634,17 @@ fn b64_decode(input: &str) -> Option<Vec<u8>> {
 /// and `ldp-time` onto `headers`, replacing any pre-existing values for those
 /// header names while keeping all other entry headers intact.
 pub fn insert_kv_event_headers(headers: &mut Headers, kv: &str, key: &[u8], op: KvEventOp, version: u64, time: u64) {
-    headers.insert(KV_HEADER, kv);
     headers.remove(KEY_HEADER);
     headers.remove(KEY_BASE64_HEADER);
+    headers.set_system_bounded(KV_HEADER, kv);
     if let Some(s) = is_header_safe_utf8(key) {
-        headers.insert(KEY_HEADER, s);
+        headers.set_system_bounded(KEY_HEADER, s);
     } else {
-        headers.insert(KEY_BASE64_HEADER, b64_encode(key));
+        headers.set_system_bounded(KEY_BASE64_HEADER, b64_encode(key));
     }
-    headers.insert(OP_HEADER, op.as_str());
-    headers.insert(VERSION_HEADER, version.to_string());
-    headers.insert(TIME_HEADER, crate::sqlwire::format_timestamp(time as i64, true));
+    headers.set_system_bounded(OP_HEADER, op.as_str());
+    headers.set_system_bounded(VERSION_HEADER, version.to_string());
+    headers.set_system_bounded(TIME_HEADER, crate::sqlwire::format_timestamp(time as i64, true));
 }
 
 impl KvEvent {
@@ -1787,6 +1855,7 @@ impl QueueOp {
             QueueOp::Ack { consumer, seqs, sync } => {
                 out.put_u8(if *sync { 3 | OP_SYNC } else { 3 });
                 put_str(out, consumer);
+                let seqs = &seqs[..seqs.len().min(u16::MAX as usize)];
                 out.put_u16(seqs.len() as u16);
                 seqs.iter().for_each(|s| out.put_u64(*s));
             }
@@ -1794,6 +1863,7 @@ impl QueueOp {
                 out.put_u8(4);
                 put_str(out, consumer);
                 out.put_u32(*delay_ms);
+                let seqs = &seqs[..seqs.len().min(u16::MAX as usize)];
                 out.put_u16(seqs.len() as u16);
                 seqs.iter().for_each(|s| out.put_u64(*s));
             }
@@ -1801,6 +1871,7 @@ impl QueueOp {
                 out.put_u8(5);
                 put_str(out, consumer);
                 out.put_u32(*extend_ms);
+                let seqs = &seqs[..seqs.len().min(u16::MAX as usize)];
                 out.put_u16(seqs.len() as u16);
                 seqs.iter().for_each(|s| out.put_u64(*s));
             }
@@ -1819,6 +1890,7 @@ impl QueueOp {
             }
             QueueOp::Delete { seqs } => {
                 out.put_u8(8);
+                let seqs = &seqs[..seqs.len().min(u16::MAX as usize)];
                 out.put_u16(seqs.len() as u16);
                 seqs.iter().for_each(|s| out.put_u64(*s));
             }
@@ -1830,6 +1902,7 @@ impl QueueOp {
             }
             QueueOp::Requeue { seqs, all, limit, subject_filter, target_queue, target_subject, keep } => {
                 out.put_u8(10);
+                let seqs = &seqs[..seqs.len().min(u16::MAX as usize)];
                 out.put_u16(seqs.len() as u16);
                 seqs.iter().for_each(|s| out.put_u64(*s));
                 out.put_u8(*all as u8);
@@ -1952,6 +2025,7 @@ impl QueueReply {
                 let (from, to) = missed.unwrap_or_default();
                 out.put_u64(from);
                 out.put_u64(to);
+                let messages = &messages[..messages.len().min(u16::MAX as usize)];
                 out.put_u16(messages.len() as u16);
                 for m in messages {
                     out.put_u64(m.seq);
@@ -1971,6 +2045,7 @@ impl QueueReply {
                 out.put_u64(*total);
                 out.put_u64(*bytes);
                 out.put_u8(*more as u8);
+                let messages = &messages[..messages.len().min(u16::MAX as usize)];
                 out.put_u16(messages.len() as u16);
                 for m in messages {
                     put_peeked(out, m);
@@ -2000,6 +2075,7 @@ impl QueueReply {
                 out.put_u64(*deleted);
                 out.put_u64(*skipped);
                 out.put_u8(*more as u8);
+                let errors = &errors[..errors.len().min(u16::MAX as usize)];
                 out.put_u16(errors.len() as u16);
                 for (seq, err) in errors {
                     out.put_u64(*seq);
@@ -2114,7 +2190,15 @@ pub enum ProtoError {
 }
 
 fn put_str(out: &mut BytesMut, s: &str) {
-    debug_assert!(s.len() <= u16::MAX as usize);
+    let s = if s.len() <= u16::MAX as usize {
+        s
+    } else {
+        let mut end = u16::MAX as usize;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[..end]
+    };
     out.put_u16(s.len() as u16);
     out.put_slice(s.as_bytes());
 }
@@ -2139,6 +2223,7 @@ fn get_str(b: &mut Bytes) -> Result<String, ProtoError> {
 }
 
 fn put_nodes(out: &mut BytesMut, nodes: &[NodeAddr]) {
+    let nodes = &nodes[..nodes.len().min(u16::MAX as usize)];
     out.put_u16(nodes.len() as u16);
     for n in nodes {
         put_str(out, &n.name);
@@ -2826,7 +2911,7 @@ pub fn encode_queue_ack(
     seqs: &[u64],
     sync: bool,
 ) {
-    debug_assert!(seqs.len() <= u16::MAX as usize);
+    let seqs = &seqs[..seqs.len().min(u16::MAX as usize)];
     let frame_len = 12 + queue.len() + consumer.len() + seqs.len() * 8;
     out.reserve(4 + frame_len);
     out.put_u32(frame_len as u32);
@@ -2851,7 +2936,7 @@ pub fn encode_queue_nack(
     seqs: &[u64],
     delay_ms: u32,
 ) {
-    debug_assert!(seqs.len() <= u16::MAX as usize);
+    let seqs = &seqs[..seqs.len().min(u16::MAX as usize)];
     let frame_len = 16 + queue.len() + consumer.len() + seqs.len() * 8;
     out.reserve(4 + frame_len);
     out.put_u32(frame_len as u32);
@@ -2877,7 +2962,7 @@ pub fn encode_queue_extend(
     seqs: &[u64],
     extend_ms: u32,
 ) {
-    debug_assert!(seqs.len() <= u16::MAX as usize);
+    let seqs = &seqs[..seqs.len().min(u16::MAX as usize)];
     let frame_len = 16 + queue.len() + consumer.len() + seqs.len() * 8;
     out.reserve(4 + frame_len);
     out.put_u32(frame_len as u32);
@@ -3353,13 +3438,15 @@ impl Frame {
             Frame::Routes(routes) => {
                 let at = begin(out, T_ROUTES);
                 out.put_u64(routes.epoch);
-                out.put_u16(routes.routes.len() as u16);
-                for r in &routes.routes {
+                let rs = &routes.routes[..routes.routes.len().min(u16::MAX as usize)];
+                out.put_u16(rs.len() as u16);
+                for r in rs {
                     out.put_u8(r.component);
                     put_str(out, &r.name);
                     put_str(out, &r.leader);
-                    out.put_u16(r.readers.len() as u16);
-                    for reader in &r.readers {
+                    let readers = &r.readers[..r.readers.len().min(u16::MAX as usize)];
+                    out.put_u16(readers.len() as u16);
+                    for reader in readers {
                         put_str(out, reader);
                     }
                 }

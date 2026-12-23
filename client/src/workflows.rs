@@ -540,7 +540,7 @@ pub struct WfCtx {
     attempt: u32,
     /// The run lock's fencing token, written to `runs.fencing_token` when the run was claimed.
     token: i64,
-    lost: Arc<std::sync::atomic::AtomicBool>,
+    lease: crate::LockLease,
     /// Every step row of the run, read once per wake and kept up to date.
     steps: Arc<parking_lot::Mutex<HashMap<String, serde_json::Value>>>,
     /// Step and sleep keys this execution used, to catch one used twice.
@@ -574,7 +574,7 @@ impl WfCtx {
 
     /// [`WfError::Fenced`] once this worker's run lock is lost: another worker may own the run now.
     fn check_lock(&self) -> Result<(), WfError> {
-        if self.lost.load(std::sync::atomic::Ordering::Relaxed) { Err(WfError::Fenced) } else { Ok(()) }
+        if self.lease.is_lost() { Err(WfError::Fenced) } else { Ok(()) }
     }
 
     /// Errs if this execution already used `key` (a step key, or `$sleep:<key>`):
@@ -666,11 +666,11 @@ impl WfCtx {
         self.claim_key(&sleep_key)?;
         let now = self.db_now_ms().await?;
         let ms = i64::try_from(dur.as_millis()).unwrap_or(i64::MAX / 2);
-        let wake_at: i64 = self.memo(&sleep_key, || async move { Ok(now + ms) }).await?;
+        let wake_at: i64 = self.memo(&sleep_key, || async move { Ok(now.saturating_add(ms)) }).await?;
         if now >= wake_at {
             return Ok(());
         }
-        self.schedule_wake(wake_at - now, &sleep_timer_id(&self.run_id, key)).await?;
+        self.schedule_wake(wake_at.saturating_sub(now), &sleep_timer_id(&self.run_id, key)).await?;
         Err(WfError::Suspended)
     }
 
@@ -707,7 +707,8 @@ impl WfCtx {
         }
         let now = self.db_now_ms().await?;
         let ms = i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX / 2);
-        let deadline: i64 = self.memo(&format!("$signal:{name}:deadline"), || async move { Ok(now + ms) }).await?;
+        let deadline: i64 =
+            self.memo(&format!("$signal:{name}:deadline"), || async move { Ok(now.saturating_add(ms)) }).await?;
         if now >= deadline {
             // The signal may have committed since we looked: the outcome row decides.
             let late = self.load_signal(name).await?;
@@ -718,7 +719,7 @@ impl WfCtx {
                 _ => Ok(None),
             };
         }
-        self.schedule_wake(deadline - now, &timeout_timer_id(&self.run_id, name)).await?;
+        self.schedule_wake(deadline.saturating_sub(now), &timeout_timer_id(&self.run_id, name)).await?;
         Err(WfError::Suspended)
     }
 
@@ -748,13 +749,23 @@ impl WfCtx {
 
     async fn schedule_wake(&self, remaining_ms: i64, timer_id: &str) -> Result<(), WfError> {
         self.check_lock()?;
-        let delay_secs = ((remaining_ms + 999) / 1000).max(1);
-        self.db
+        let delay_secs = (remaining_ms.saturating_add(999) / 1000).max(1);
+        let res = self
+            .db
             .sql(
-                r#"select $1 as "runId", $2 as kind into subject 'wf.v1.wake.' || kind || '.' || "runId" delay $3 id $4"#,
-                &[self.run_id.as_str().into(), self.kind.as_str().into(), delay_secs.into(), timer_id.into()],
+                r#"select $1 as "runId", $2 as kind from _workflows.runs where id = $1 and fencing_token = $5 into subject 'wf.v1.wake.' || kind || '.' || "runId" delay $3 id $4"#,
+                &[
+                    self.run_id.as_str().into(),
+                    self.kind.as_str().into(),
+                    delay_secs.into(),
+                    timer_id.into(),
+                    self.token.into(),
+                ],
             )
             .await?;
+        if affected(&res) == 0 {
+            return Err(WfError::Fenced);
+        }
         Ok(())
     }
 
@@ -1176,7 +1187,7 @@ async fn execute(
         run_id: run_id.to_string(),
         attempt,
         token,
-        lost: lock.lost_flag(),
+        lease: lock.lease(),
     };
     // Every outcome is written only while this worker's token still owns the run.
     match f(ctx, input).await {

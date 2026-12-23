@@ -912,7 +912,7 @@ impl Migrator {
             let started = Instant::now();
             if m.up_transactional() {
                 let session = self.begin().await?;
-                if let Err(err) = self.exec_sql_step(m.up_sql(), m.id(), Some(&session)).await {
+                if let Err(err) = self.exec_sql_step(m.up_sql(), m.id(), Some(&session), None).await {
                     let _ = self.rollback(&session).await;
                     return Err(err);
                 }
@@ -920,6 +920,10 @@ impl Migrator {
                 if let Err(err) = self.record_applied(key, m.id(), m.checksum(), duration_ms, Some(&session)).await {
                     let _ = self.rollback(&session).await;
                     return Err(err);
+                }
+                if lock.is_lost() {
+                    let _ = self.rollback(&session).await;
+                    return Err(MigrateError::LockLost { lock: lock_name.to_string(), before: m.id().to_string() });
                 }
                 if let Err(err) = self.commit(&session, Some(m.id())).await {
                     let _ = self.rollback(&session).await;
@@ -931,7 +935,10 @@ impl Migrator {
                     duration_ms,
                 });
             } else {
-                self.exec_sql_step(m.up_sql(), m.id(), None).await?;
+                self.exec_sql_step(m.up_sql(), m.id(), None, Some((lock_name, lock))).await?;
+                if lock.is_lost() {
+                    return Err(MigrateError::LockLost { lock: lock_name.to_string(), before: m.id().to_string() });
+                }
                 let duration_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
                 self.record_applied(key, m.id(), m.checksum(), duration_ms, None).await?;
                 newly_applied.push(AppliedMigration {
@@ -1008,7 +1015,7 @@ impl Migrator {
             let started = Instant::now();
             if m.down_transactional() {
                 let session = self.begin().await?;
-                if let Err(err) = self.exec_sql_step(m.down_sql(), m.id(), Some(&session)).await {
+                if let Err(err) = self.exec_sql_step(m.down_sql(), m.id(), Some(&session), None).await {
                     let _ = self.rollback(&session).await;
                     return Err(err);
                 }
@@ -1016,12 +1023,19 @@ impl Migrator {
                     let _ = self.rollback(&session).await;
                     return Err(err);
                 }
+                if lock.is_lost() {
+                    let _ = self.rollback(&session).await;
+                    return Err(MigrateError::LockLost { lock: lock_name.to_string(), before: m.id().to_string() });
+                }
                 if let Err(err) = self.commit(&session, Some(m.id())).await {
                     let _ = self.rollback(&session).await;
                     return Err(err);
                 }
             } else {
-                self.exec_sql_step(m.down_sql(), m.id(), None).await?;
+                self.exec_sql_step(m.down_sql(), m.id(), None, Some((lock_name, lock))).await?;
+                if lock.is_lost() {
+                    return Err(MigrateError::LockLost { lock: lock_name.to_string(), before: m.id().to_string() });
+                }
                 self.delete_applied(key, m.id(), None).await?;
             }
 
@@ -1036,7 +1050,13 @@ impl Migrator {
         Ok(MigrateDownReport { reverted })
     }
 
-    async fn exec_sql_step(&self, sql: &str, migration_id: &str, session: Option<&str>) -> Result<()> {
+    async fn exec_sql_step(
+        &self,
+        sql: &str,
+        migration_id: &str,
+        session: Option<&str>,
+        lock_check: Option<(&str, &crate::Lock)>,
+    ) -> Result<()> {
         if session.is_some() {
             if has_sql_statements(sql) {
                 let ans = self.client.sql_query(&self.database, sql, &[], session).await?;
@@ -1044,6 +1064,14 @@ impl Migrator {
             }
         } else {
             for stmt in split_sql_statements(sql) {
+                if let Some((lock_name, lock)) = lock_check
+                    && lock.is_lost()
+                {
+                    return Err(MigrateError::LockLost {
+                        lock: lock_name.to_string(),
+                        before: migration_id.to_string(),
+                    });
+                }
                 let ans = self.client.sql_query(&self.database, stmt, &[], None).await?;
                 check_sql_answer(ans, Some(migration_id))?;
             }

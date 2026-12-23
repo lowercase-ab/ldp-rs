@@ -2292,7 +2292,7 @@ impl Client {
             "db.operation.name" = op_name,
         );
         async move {
-            let repeatable = repeatable || !matches!(op, LockOp::Acquire { .. });
+            let repeatable = repeatable || !matches!(op, LockOp::Acquire { .. } | LockOp::OpenSession { .. });
             // Longer than a new leader takes to be chosen when the old one's
             // node goes away (about ten seconds).
             let mut deadline: Option<tokio::time::Instant> = None;
@@ -2389,6 +2389,11 @@ impl Client {
             "url.path" = path,
         );
         async move {
+            let repeatable = method.eq_ignore_ascii_case("GET")
+                || method.eq_ignore_ascii_case("HEAD")
+                || method.eq_ignore_ascii_case("PUT")
+                || method.eq_ignore_ascii_case("DELETE")
+                || (method.eq_ignore_ascii_case("POST") && (path.ends_with("/describe") || path.ends_with("/wait")));
             let deadline = tokio::time::Instant::now() + retry_for;
             let mut wait = Duration::from_millis(50);
             let trace = self.current_trace();
@@ -2412,6 +2417,7 @@ impl Client {
                     Ok(()) => match rx.await {
                         Ok(answer) if answer.status != 503 => return Ok(answer),
                         Ok(answer) => admin_error(answer),
+                        Err(_) if !repeatable => return Err(Error::Unknown("disconnected".into())),
                         Err(_) => Error::Disconnected,
                     },
                 };
@@ -3740,10 +3746,17 @@ impl Kv {
     }
 
     /// Delete every key starting with `prefix` in batches; returns the total
-    /// number of keys deleted. Pass an empty slice (or use [`Kv::clear`]) to
+    /// number of keys deleted. `prefix` must not be empty; use [`Kv::clear`] to
     /// delete all keys in this key-value store.
     pub async fn delete_prefix(&self, prefix: impl AsRef<[u8]>) -> Result<u64, Error> {
         let prefix = prefix.as_ref();
+        if prefix.is_empty() {
+            return Err(Error::Invalid("prefix must not be empty; use clear() to delete all keys".into()));
+        }
+        self.delete_prefix_inner(prefix).await
+    }
+
+    async fn delete_prefix_inner(&self, prefix: &[u8]) -> Result<u64, Error> {
         let end = kv_prefix_end(prefix);
         let mut cursor = prefix.to_vec();
         let mut deleted: u64 = 0;
@@ -3779,7 +3792,7 @@ impl Kv {
 
     /// Delete all keys in this key-value store; returns the number of keys deleted.
     pub async fn clear(&self) -> Result<u64, Error> {
-        self.delete_prefix(b"").await
+        self.delete_prefix_inner(b"").await
     }
 }
 
@@ -3795,7 +3808,7 @@ fn kv_prefix_end(prefix: &[u8]) -> Vec<u8> {
 }
 
 fn validate_path_segment(what: &str, s: &str) -> Result<(), Error> {
-    if s.is_empty() || s.contains(['/', '?', '#']) {
+    if s.is_empty() || s == "." || s == ".." || s.contains(['/', '?', '#', '\0']) {
         return Err(Error::Invalid(format!("invalid {what} name '{s}'")));
     }
     Ok(())
@@ -5475,6 +5488,49 @@ impl Default for LockSessionOptions {
     }
 }
 
+/// Shared monotonic lease deadline and sticky lost flag for a [`Lock`] or [`LockSession`].
+#[derive(Clone)]
+pub(crate) struct LockLease {
+    origin: tokio::time::Instant,
+    expires_ms: Arc<std::sync::atomic::AtomicU64>,
+    lost: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LockLease {
+    fn new(lease_ms: u32) -> Self {
+        Self {
+            origin: tokio::time::Instant::now(),
+            expires_ms: Arc::new(std::sync::atomic::AtomicU64::new(u64::from(lease_ms))),
+            lost: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn record_renewed(&self, attempt_at: tokio::time::Instant, lease_ms: u32) -> bool {
+        if self.lost.load(Ordering::Relaxed) {
+            return false;
+        }
+        let elapsed = attempt_at.saturating_duration_since(self.origin).as_millis().min(u64::MAX as u128) as u64;
+        self.expires_ms.store(elapsed.saturating_add(u64::from(lease_ms)), Ordering::Relaxed);
+        true
+    }
+
+    fn mark_lost(&self) {
+        self.lost.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn is_lost(&self) -> bool {
+        if self.lost.load(Ordering::Relaxed) {
+            return true;
+        }
+        let elapsed = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        if elapsed >= self.expires_ms.load(Ordering::Relaxed) {
+            self.lost.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+}
+
 /// A lock session: one background task renews a shared lease for every lock
 /// acquired through the session, and closing or dropping it releases all of
 /// them together in bounded batches.
@@ -5483,37 +5539,41 @@ pub struct LockSession {
     id: u64,
     lease_ms: u32,
     owner: String,
-    lost: Arc<std::sync::atomic::AtomicBool>,
+    lease: LockLease,
     renewer: tokio::task::JoinHandle<()>,
     closed: bool,
 }
 
 impl LockSession {
     fn start(client: Client, id: u64, lease_ms: u32, owner: String) -> LockSession {
-        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lease_state = LockLease::new(lease_ms);
         let renewer = {
-            let (client, lost) = (client.clone(), lost.clone());
+            let (client, lease_state) = (client.clone(), lease_state.clone());
             let lease = Duration::from_millis(u64::from(lease_ms));
             tokio::spawn(async move {
-                let mut renewed = tokio::time::Instant::now();
                 loop {
                     tokio::time::sleep(lease / 3).await;
+                    let attempt_at = tokio::time::Instant::now();
                     let op = LockOp::RenewSession { id };
                     match client.lock_request(op, true).await {
-                        Ok(_) => renewed = tokio::time::Instant::now(),
+                        Ok(_) => {
+                            if !lease_state.record_renewed(attempt_at, lease_ms) {
+                                break;
+                            }
+                        }
                         Err(Error::NotFound(_)) | Err(Error::Closed) => break,
                         Err(e) => {
                             tracing::debug!("ldp: renewing lock session {id}: {e}");
-                            if renewed.elapsed() >= lease {
+                            if lease_state.is_lost() {
                                 break;
                             }
                         }
                     }
                 }
-                lost.store(true, Ordering::Relaxed);
+                lease_state.mark_lost();
             })
         };
-        LockSession { client, id, lease_ms, owner, lost, renewer, closed: false }
+        LockSession { client, id, lease_ms, owner, lease: lease_state, renewer, closed: false }
     }
 
     /// The session's cluster-assigned id.
@@ -5524,7 +5584,7 @@ impl LockSession {
     /// True once the session was closed or could not be renewed for a whole
     /// lease; every [`Lock`] acquired through it reports `is_lost() == true`.
     pub fn is_lost(&self) -> bool {
-        self.lost.load(Ordering::Relaxed)
+        self.lease.is_lost()
     }
 
     /// Acquire a lock bound to this session (no per-lock renewal task).
@@ -5542,7 +5602,7 @@ impl LockSession {
         };
         match self.client.lock_request(op, false).await? {
             LockReply::Granted { token, .. } => {
-                Ok(Some(Lock::from_session(self.client.clone(), name, token, self.lost.clone())))
+                Ok(Some(Lock::from_session(self.client.clone(), name, token, self.lease.clone())))
             }
             LockReply::Busy => Ok(None),
             _ => Err(Error::Invalid("unexpected reply".into())),
@@ -5567,7 +5627,7 @@ impl LockSession {
     /// Close the session and release every lock held under it.
     pub async fn close(mut self) -> Result<(), Error> {
         self.closed = true;
-        self.lost.store(true, Ordering::Relaxed);
+        self.lease.mark_lost();
         self.renewer.abort();
         match self.client.lock_request(LockOp::CloseSession { id: self.id }, true).await {
             Ok(_) | Err(Error::NotFound(_)) => Ok(()),
@@ -5578,7 +5638,7 @@ impl LockSession {
 
 impl Drop for LockSession {
     fn drop(&mut self) {
-        self.lost.store(true, Ordering::Relaxed);
+        self.lease.mark_lost();
         self.renewer.abort();
         if self.closed {
             return;
@@ -5602,41 +5662,45 @@ pub struct Lock {
     client: Client,
     name: String,
     token: u64,
-    lost: Arc<std::sync::atomic::AtomicBool>,
+    lease: LockLease,
     renewer: Option<tokio::task::JoinHandle<()>>,
     released: bool,
 }
 
 impl Lock {
     fn start(client: Client, name: &str, token: u64, lease_ms: u32) -> Lock {
-        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lease_state = LockLease::new(lease_ms);
         let renewer = {
-            let (client, name, lost) = (client.clone(), name.to_string(), lost.clone());
+            let (client, name, lease_state) = (client.clone(), name.to_string(), lease_state.clone());
             let lease = Duration::from_millis(u64::from(lease_ms));
             tokio::spawn(async move {
-                let mut renewed = tokio::time::Instant::now();
                 loop {
                     tokio::time::sleep(lease / 3).await;
+                    let attempt_at = tokio::time::Instant::now();
                     let op = LockOp::Renew { name: name.clone(), token };
                     match client.lock_request(op, true).await {
-                        Ok(_) => renewed = tokio::time::Instant::now(),
+                        Ok(_) => {
+                            if !lease_state.record_renewed(attempt_at, lease_ms) {
+                                break;
+                            }
+                        }
                         Err(Error::NotFound(_)) | Err(Error::Closed) => break,
                         Err(e) => {
                             tracing::debug!("ldp: renewing lock {name}: {e}");
-                            if renewed.elapsed() >= lease {
+                            if lease_state.is_lost() {
                                 break;
                             }
                         }
                     }
                 }
-                lost.store(true, Ordering::Relaxed);
+                lease_state.mark_lost();
             })
         };
-        Lock { client, name: name.to_string(), token, lost, renewer: Some(renewer), released: false }
+        Lock { client, name: name.to_string(), token, lease: lease_state, renewer: Some(renewer), released: false }
     }
 
-    fn from_session(client: Client, name: &str, token: u64, lost: Arc<std::sync::atomic::AtomicBool>) -> Lock {
-        Lock { client, name: name.to_string(), token, lost, renewer: None, released: false }
+    fn from_session(client: Client, name: &str, token: u64, lease: LockLease) -> Lock {
+        Lock { client, name: name.to_string(), token, lease, renewer: None, released: false }
     }
 
     pub fn name(&self) -> &str {
@@ -5651,13 +5715,13 @@ impl Lock {
     /// The lease ran out (or could not be renewed for a whole lease): the
     /// lock may be someone else's now.
     pub fn is_lost(&self) -> bool {
-        self.lost.load(Ordering::Relaxed)
+        self.lease.is_lost()
     }
 
-    /// The flag behind [`Lock::is_lost`], for code that outlives a borrow of the lock.
+    /// The monotonic lease state behind [`Lock::is_lost`], for code that outlives a borrow of the lock.
     #[cfg(feature = "workflows")]
-    pub(crate) fn lost_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.lost)
+    pub(crate) fn lease(&self) -> LockLease {
+        self.lease.clone()
     }
 
     /// Free the lock.
@@ -5679,7 +5743,7 @@ impl Drop for Lock {
         if let Some(renewer) = self.renewer.take() {
             renewer.abort();
         }
-        if self.released || self.lost.load(Ordering::Relaxed) {
+        if self.released || self.lease.is_lost() {
             return;
         }
         let (client, op) = (self.client.clone(), LockOp::Release { name: self.name.clone(), token: self.token });
@@ -5924,5 +5988,25 @@ mod connect_order_tests {
         assert!(o.record_sql_text);
         assert_eq!(o.trace_context.as_ref().unwrap()(), Some(tc));
         assert!(format!("{o:?}").contains("<fn>"));
+    }
+
+    #[test]
+    fn validate_path_segment_rejects_traversal_and_null() {
+        assert!(validate_path_segment("queue", "orders-1").is_ok());
+        assert!(validate_path_segment("queue", "a..b").is_ok());
+        for bad in ["", ".", "..", "a/b", "a?b", "a#b", "a\0b"] {
+            assert!(matches!(validate_path_segment("queue", bad), Err(Error::Invalid(_))), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lock_lease_expires_monotonically_and_stays_lost() {
+        let lease = LockLease::new(20);
+        assert!(!lease.is_lost());
+        let attempt_at = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert!(lease.is_lost());
+        assert!(!lease.record_renewed(attempt_at, 5_000));
+        assert!(lease.is_lost());
     }
 }
