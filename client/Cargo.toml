@@ -1,6 +1,6 @@
 [package]
 name = "ldp-client"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 description = "Client for ldp: the wire protocol and an async connection with discovery and failover"
 license.workspace = true

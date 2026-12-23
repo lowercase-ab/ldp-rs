@@ -6,6 +6,7 @@
 //! and vector query values are packed as little-endian `f32`s for direct
 //! zero-parsing handoff.
 
+use crate::SearchFilter;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::proto::ProtoError;
@@ -609,17 +610,31 @@ impl SearchQuery {
         self
     }
 
+    /// [`SearchQuery::filter`] with bound values: they are added to `params`
+    /// and the text is numbered to match.
+    pub fn filter_bound(mut self, filter: SearchFilter) -> Self {
+        self.where_clause = Some(filter.append_to(&mut self.params));
+        self
+    }
+
+    /// Add the values of `b` to `params` and return its text, for a sort key or
+    /// the `where` of an include, join or link.
+    pub fn bound_text(&mut self, b: SearchFilter) -> String {
+        b.append_to(&mut self.params)
+    }
+
     pub fn param(mut self, v: impl Into<SearchParam>) -> Self {
         self.params.push(v.into());
         self
     }
 
+    /// Add parameter values after those already there.
     pub fn params<I, V>(mut self, params: I) -> Self
     where
         I: IntoIterator<Item = V>,
         V: Into<SearchParam>,
     {
-        self.params = params.into_iter().map(Into::into).collect();
+        self.params.extend(params.into_iter().map(Into::into));
         self
     }
 

@@ -38,6 +38,7 @@
 
 #[cfg(feature = "actors")]
 pub mod actors;
+mod bound;
 pub mod migrate;
 pub mod tls;
 pub mod proto;
@@ -57,6 +58,7 @@ mod queuecheck;
 #[cfg(any(feature = "actors", feature = "workflows"))]
 pub(crate) use queuecheck::check_queue_for;
 
+pub use bound::{Bound, SearchFilter, SqlFragment, subject_token};
 pub use timestamp::{ParseTimestampError, Timestamp};
 
 pub use ldp_client_macros::{
@@ -2430,7 +2432,7 @@ impl Client {
     /// Inspect live outbox backlog, lane delivery metrics, and recent drops for a SQL database.
     pub async fn outbox_status(&self, database: &str) -> Result<OutboxStatus, Error> {
         let db = encode_path_segment(database);
-        let answer = self.admin_request("GET", &format!("/databases/{db}/outbox"), Bytes::new()).await?;
+        let answer = self.admin_request("GET", &bound::admin_path(&["databases", &db, "outbox"]), Bytes::new()).await?;
         if !answer.is_success() {
             return Err(admin_error(answer));
         }
@@ -2440,7 +2442,7 @@ impl Client {
     /// Inspect live `CREATE SYNC` state, tracked counts, target collection health, and schema compatibility.
     pub async fn syncs_status(&self, database: &str) -> Result<SyncsStatus, Error> {
         let db = encode_path_segment(database);
-        let answer = self.admin_request("GET", &format!("/databases/{db}/syncs"), Bytes::new()).await?;
+        let answer = self.admin_request("GET", &bound::admin_path(&["databases", &db, "syncs"]), Bytes::new()).await?;
         if !answer.is_success() {
             return Err(admin_error(answer));
         }
@@ -2455,7 +2457,7 @@ impl Client {
         let answer = self
             .admin_request_with_timeout(
                 "POST",
-                &format!("/databases/{db}/outbox/wait"),
+                &bound::admin_path(&["databases", &db, "outbox", "wait"]),
                 Bytes::from(opts.to_json()),
                 retry_for,
             )
@@ -2480,7 +2482,7 @@ impl Client {
         let answer = self
             .admin_request_with_timeout(
                 "POST",
-                &format!("/databases/{db}/syncs/{sync}/wait"),
+                &bound::admin_path(&["databases", &db, "syncs", &sync, "wait"]),
                 Bytes::from(opts.to_json()),
                 retry_for,
             )
@@ -2594,7 +2596,7 @@ impl Client {
     /// its subject once per tick, from one node. A change starts its ticks
     /// afresh.
     pub async fn ensure_schedule(&self, name: &str, spec: ScheduleSpec) -> Result<AppliedSchedule, Error> {
-        let answer = self.admin_request("PUT", &format!("/schedules/{name}"), Bytes::from(spec.to_json()?)).await?;
+        let answer = self.admin_request("PUT", &bound::admin_path(&["schedules", name]), Bytes::from(spec.to_json()?)).await?;
         if answer.is_success() {
             resources::parse_applied_schedule(&answer.body).map_err(Error::Invalid)
         } else {
@@ -2604,7 +2606,7 @@ impl Client {
 
     /// Inspect one schedule in this namespace (`None` if it does not exist).
     pub async fn get_schedule(&self, name: &str) -> Result<Option<ScheduleInfo>, Error> {
-        let answer = self.admin_request("GET", &format!("/schedules/{name}"), Bytes::new()).await?;
+        let answer = self.admin_request("GET", &bound::admin_path(&["schedules", name]), Bytes::new()).await?;
         if answer.is_success() {
             resources::parse_schedule(&answer.body).map(Some).map_err(Error::Invalid)
         } else if answer.status == 404 {
@@ -2626,7 +2628,7 @@ impl Client {
 
     /// Delete a schedule (requires namespace `read_write` role): false if it did not exist.
     pub async fn delete_schedule(&self, name: &str) -> Result<bool, Error> {
-        let answer = self.admin_request("DELETE", &format!("/schedules/{name}"), Bytes::new()).await?;
+        let answer = self.admin_request("DELETE", &bound::admin_path(&["schedules", name]), Bytes::new()).await?;
         if answer.is_success() {
             Ok(true)
         } else if answer.status == 404 {
@@ -2652,7 +2654,7 @@ impl Client {
     }
 
     async fn schedule_action(&self, name: &str, action: &str) -> Result<ScheduleInfo, Error> {
-        let answer = self.admin_request("POST", &format!("/schedules/{name}/{action}"), Bytes::new()).await?;
+        let answer = self.admin_request("POST", &bound::admin_path(&["schedules", name, action]), Bytes::new()).await?;
         if answer.is_success() {
             resources::parse_schedule(&answer.body).map_err(Error::Invalid)
         } else {
@@ -2669,7 +2671,7 @@ impl Client {
     /// `tier` differs from the existing KV. Replication needs no setting:
     /// copies follow the eligible nodes.
     pub(crate) async fn ensure_kv(&self, name: &str, spec: KvSpec) -> Result<AppliedKv, Error> {
-        let answer = self.admin_request("PUT", &format!("/kvs/{name}"), Bytes::from(spec.to_json()?)).await?;
+        let answer = self.admin_request("PUT", &bound::admin_path(&["kvs", name]), Bytes::from(spec.to_json()?)).await?;
         if answer.is_success() {
             resources::parse_applied_kv(&answer.body).map_err(Error::Invalid)
         } else {
@@ -2679,7 +2681,7 @@ impl Client {
 
     /// Inspect one key-value in this namespace (`None` if it does not exist).
     pub async fn get_kv(&self, name: &str) -> Result<Option<KvInfo>, Error> {
-        let answer = self.admin_request("GET", &format!("/kvs/{name}"), Bytes::new()).await?;
+        let answer = self.admin_request("GET", &bound::admin_path(&["kvs", name]), Bytes::new()).await?;
         if answer.is_success() {
             resources::parse_kv(&answer.body).map(Some).map_err(Error::Invalid)
         } else if answer.status == 404 {
@@ -2702,7 +2704,7 @@ impl Client {
     /// Delete a key-value from this namespace (requires namespace `admin` role).
     /// Returns `Ok(true)` if deleted, or `Ok(false)` if it did not exist.
     pub(crate) async fn delete_kv(&self, name: &str) -> Result<bool, Error> {
-        let answer = self.admin_request("DELETE", &format!("/kvs/{name}"), Bytes::new()).await?;
+        let answer = self.admin_request("DELETE", &bound::admin_path(&["kvs", name]), Bytes::new()).await?;
         if answer.is_success() {
             Ok(true)
         } else if answer.status == 404 {
@@ -2720,7 +2722,7 @@ impl Client {
     /// [`ResourceOutcome::Unchanged`]. Returns [`Error::Conflict`] if an
     /// immutable setting (`tier` or `latest_per_subject`) differs.
     pub(crate) async fn ensure_queue(&self, name: &str, spec: QueueSpec) -> Result<AppliedQueue, Error> {
-        let answer = self.admin_request("PUT", &format!("/queues/{name}"), Bytes::from(spec.to_json()?)).await?;
+        let answer = self.admin_request("PUT", &bound::admin_path(&["queues", name]), Bytes::from(spec.to_json()?)).await?;
         if answer.is_success() {
             resources::parse_applied_queue(&answer.body).map_err(Error::Invalid)
         } else {
@@ -2730,7 +2732,7 @@ impl Client {
 
     /// Inspect one queue in this namespace (`None` if it does not exist).
     pub async fn get_queue(&self, name: &str) -> Result<Option<QueueInfo>, Error> {
-        let answer = self.admin_request("GET", &format!("/queues/{name}"), Bytes::new()).await?;
+        let answer = self.admin_request("GET", &bound::admin_path(&["queues", name]), Bytes::new()).await?;
         if answer.is_success() {
             resources::parse_queue(&answer.body).map(Some).map_err(Error::Invalid)
         } else if answer.status == 404 {
@@ -2753,7 +2755,7 @@ impl Client {
     /// Delete a queue from this namespace (requires namespace `admin` role).
     /// Returns `Ok(true)` if deleted, or `Ok(false)` if it did not exist.
     pub(crate) async fn delete_queue(&self, name: &str) -> Result<bool, Error> {
-        let answer = self.admin_request("DELETE", &format!("/queues/{name}"), Bytes::new()).await?;
+        let answer = self.admin_request("DELETE", &bound::admin_path(&["queues", name]), Bytes::new()).await?;
         if answer.is_success() {
             Ok(true)
         } else if answer.status == 404 {
@@ -2769,7 +2771,7 @@ impl Client {
     /// Creates the database if missing, updates `tolerance` and
     /// `read_replicas` if changed, or returns [`ResourceOutcome::Unchanged`].
     pub(crate) async fn ensure_database(&self, name: &str, spec: DatabaseSpec) -> Result<AppliedDatabase, Error> {
-        let answer = self.admin_request("PUT", &format!("/databases/{name}"), Bytes::from(spec.to_json())).await?;
+        let answer = self.admin_request("PUT", &bound::admin_path(&["databases", name]), Bytes::from(spec.to_json())).await?;
         if answer.is_success() {
             resources::parse_applied_database(&answer.body).map_err(Error::Invalid)
         } else {
@@ -2779,7 +2781,7 @@ impl Client {
 
     /// Inspect one SQL database in this namespace (`None` if it does not exist).
     pub async fn get_database(&self, name: &str) -> Result<Option<DatabaseInfo>, Error> {
-        let answer = self.admin_request("GET", &format!("/databases/{name}"), Bytes::new()).await?;
+        let answer = self.admin_request("GET", &bound::admin_path(&["databases", name]), Bytes::new()).await?;
         if answer.is_success() {
             resources::parse_database(&answer.body).map(Some).map_err(Error::Invalid)
         } else if answer.status == 404 {
@@ -2802,7 +2804,7 @@ impl Client {
     /// Delete a SQL database from this namespace (requires namespace `admin` role).
     /// Returns `Ok(true)` if deleted, or `Ok(false)` if it did not exist.
     pub(crate) async fn delete_database(&self, name: &str) -> Result<bool, Error> {
-        let answer = self.admin_request("DELETE", &format!("/databases/{name}"), Bytes::new()).await?;
+        let answer = self.admin_request("DELETE", &bound::admin_path(&["databases", name]), Bytes::new()).await?;
         if answer.is_success() {
             Ok(true)
         } else if answer.status == 404 {
@@ -2818,7 +2820,7 @@ impl Client {
     /// Creates the catalog if missing, updates `tolerance` and
     /// `read_replicas` if changed, or returns [`ResourceOutcome::Unchanged`].
     pub(crate) async fn ensure_catalog(&self, name: &str, spec: CatalogSpec) -> Result<AppliedCatalog, Error> {
-        let answer = self.admin_request("PUT", &format!("/catalogs/{name}"), Bytes::from(spec.to_json())).await?;
+        let answer = self.admin_request("PUT", &bound::admin_path(&["catalogs", name]), Bytes::from(spec.to_json())).await?;
         if answer.is_success() {
             resources::parse_applied_catalog(&answer.body).map_err(Error::Invalid)
         } else {
@@ -2828,7 +2830,7 @@ impl Client {
 
     /// Inspect one search catalog in this namespace (`None` if it does not exist).
     pub async fn get_catalog(&self, name: &str) -> Result<Option<CatalogInfo>, Error> {
-        let answer = self.admin_request("GET", &format!("/catalogs/{name}"), Bytes::new()).await?;
+        let answer = self.admin_request("GET", &bound::admin_path(&["catalogs", name]), Bytes::new()).await?;
         if answer.is_success() {
             resources::parse_catalog(&answer.body).map(Some).map_err(Error::Invalid)
         } else if answer.status == 404 {
@@ -2851,7 +2853,7 @@ impl Client {
     /// Delete a search catalog from this namespace (requires namespace `admin` role).
     /// Returns `Ok(true)` if deleted, or `Ok(false)` if it did not exist.
     pub(crate) async fn delete_catalog(&self, name: &str) -> Result<bool, Error> {
-        let answer = self.admin_request("DELETE", &format!("/catalogs/{name}"), Bytes::new()).await?;
+        let answer = self.admin_request("DELETE", &bound::admin_path(&["catalogs", name]), Bytes::new()).await?;
         if answer.is_success() {
             Ok(true)
         } else if answer.status == 404 {
@@ -3929,7 +3931,7 @@ impl QueueHandle {
         validate_path_segment("queue", &self.name)?;
         let answer = self
             .client
-            .admin_request("PATCH", &format!("/queues/{}/controls", self.name), Bytes::from(controls.to_json()))
+            .admin_request("PATCH", &bound::admin_path(&["queues", &self.name, "controls"]), Bytes::from(controls.to_json()))
             .await?;
         if answer.is_success() {
             resources::parse_queue(&answer.body).map_err(Error::Invalid)
@@ -3943,7 +3945,7 @@ impl QueueHandle {
         validate_path_segment("queue", &self.name)?;
         let answer = self
             .client
-            .admin_request("POST", &format!("/queues/{}/pause", self.name), Bytes::new())
+            .admin_request("POST", &bound::admin_path(&["queues", &self.name, "pause"]), Bytes::new())
             .await?;
         if answer.is_success() {
             resources::parse_queue(&answer.body).map_err(Error::Invalid)
@@ -3957,7 +3959,7 @@ impl QueueHandle {
         validate_path_segment("queue", &self.name)?;
         let answer = self
             .client
-            .admin_request("POST", &format!("/queues/{}/resume", self.name), Bytes::new())
+            .admin_request("POST", &bound::admin_path(&["queues", &self.name, "resume"]), Bytes::new())
             .await?;
         if answer.is_success() {
             resources::parse_queue(&answer.body).map_err(Error::Invalid)
@@ -3983,7 +3985,7 @@ impl QueueHandle {
             .client
             .admin_request(
                 "PATCH",
-                &format!("/queues/{}/consumers/{consumer}/controls", self.name),
+                &bound::admin_path(&["queues", &self.name, "consumers", consumer, "controls"]),
                 Bytes::from(controls.to_json()),
             )
             .await?;
@@ -4002,7 +4004,7 @@ impl QueueHandle {
         validate_path_segment("consumer", consumer)?;
         let answer = self
             .client
-            .admin_request("POST", &format!("/queues/{}/consumers/{consumer}/pause", self.name), Bytes::new())
+            .admin_request("POST", &bound::admin_path(&["queues", &self.name, "consumers", consumer, "pause"]), Bytes::new())
             .await?;
         if answer.is_success() {
             resources::parse_consumer_controls_reply(&answer.body).map_err(Error::Invalid)
@@ -4019,7 +4021,7 @@ impl QueueHandle {
         validate_path_segment("consumer", consumer)?;
         let answer = self
             .client
-            .admin_request("POST", &format!("/queues/{}/consumers/{consumer}/resume", self.name), Bytes::new())
+            .admin_request("POST", &bound::admin_path(&["queues", &self.name, "consumers", consumer, "resume"]), Bytes::new())
             .await?;
         if answer.is_success() {
             resources::parse_consumer_controls_reply(&answer.body).map_err(Error::Invalid)
@@ -4036,7 +4038,7 @@ impl QueueHandle {
         validate_path_segment("consumer", consumer)?;
         let answer = self
             .client
-            .admin_request("DELETE", &format!("/queues/{}/consumers/{consumer}", self.name), Bytes::new())
+            .admin_request("DELETE", &bound::admin_path(&["queues", &self.name, "consumers", consumer]), Bytes::new())
             .await?;
         if answer.is_success() {
             Ok(true)
@@ -5269,6 +5271,11 @@ impl Collection {
             SearchReply::Error(e) => Err(search_wire_error(e)),
             _ => Err(Error::Invalid("unexpected search reply".into())),
         }
+    }
+
+    /// Delete every document matching `filter`, whose values are bound.
+    pub async fn delete_matching(&self, filter: SearchFilter) -> Result<u64, Error> {
+        self.delete_where(Some(&filter.text()), filter.params(), None, &[]).await
     }
 
     /// Bulk-upsert JSON documents, automatically chunking large batches to stay
