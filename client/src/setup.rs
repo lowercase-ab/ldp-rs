@@ -3,7 +3,7 @@
 //! Designed for applications running with a namespace `read_write` API token:
 //!
 //! 1. **Verifies** that every required admin-provisioned container (databases,
-//!    catalogs, key-values, queues — including databases referenced by
+//!    catalogs, KV stores, queues — including databases referenced by
 //!    migrations and catalogs referenced by collections) already exists. Fails
 //!    fast with a single actionable error listing every missing container and
 //!    the `ldp admin` command to create it; never calls admin creation APIs.
@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use crate::migrate::{DEFAULT_SCOPE, MigrateReport, Migration, Migrator, load_sql_dir};
 use crate::{
-    AppliedCatalog, AppliedCollection, AppliedDatabase, AppliedKv, AppliedQueue, AppliedSchedule,
-    CatalogSpec, Client, CollectionSpec, DatabaseSpec, Error, KvSpec, QueueSpec, ScheduleSpec,
+    AppliedCatalog, AppliedCollection, AppliedDatabase, AppliedKvStore, AppliedQueue, AppliedSchedule,
+    CatalogSpec, Client, CollectionSpec, DatabaseSpec, Error, KvStoreSpec, QueueSpec, ScheduleSpec,
 };
 
 /// Where a [`MigrationSetup`] loads its paired `.up.sql` / `.down.sql` files from.
@@ -115,6 +115,7 @@ pub struct Setup {
     /// Search catalogs that must already exist (created by an admin).
     pub catalogs: Vec<String>,
     /// Key-value stores that must already exist (created by an admin).
+    #[deprecated(note = "use `kv_store()` or `kv_stores()`")]
     pub kvs: Vec<String>,
     /// Queues that must already exist (created by an admin).
     pub queues: Vec<String>,
@@ -126,6 +127,7 @@ pub struct Setup {
     pub schedules: Vec<ScheduleSetup>,
 }
 
+#[allow(deprecated)]
 impl Setup {
     pub fn new() -> Self {
         Self::default()
@@ -137,7 +139,7 @@ impl Setup {
         Self::new().require_containers(plan)
     }
 
-    /// Require that every database, catalog, key-value, and queue declared in
+    /// Require that every database, catalog, KV store, and queue declared in
     /// `plan` already exists. Lets an application define its containers once in
     /// a [`Provision`] manifest and reuse it across admin bootstrap and
     /// `read_write` startup.
@@ -174,15 +176,27 @@ impl Setup {
     }
 
     /// Require that key-value store `name` already exists.
-    pub fn kv(mut self, name: impl Into<String>) -> Self {
+    pub fn kv_store(mut self, name: impl Into<String>) -> Self {
         self.kvs.push(name.into());
         self
     }
 
+    /// The older name of [`Setup::kv_store`].
+    #[deprecated(note = "use `kv_store`")]
+    pub fn kv(self, name: impl Into<String>) -> Self {
+        self.kv_store(name)
+    }
+
     /// Require that all listed key-value stores already exist.
-    pub fn kvs<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
+    pub fn kv_stores<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
         self.kvs.extend(names.into_iter().map(Into::into));
         self
+    }
+
+    /// The older name of [`Setup::kv_stores`].
+    #[deprecated(note = "use `kv_stores`")]
+    pub fn kvs<S: Into<String>>(self, names: impl IntoIterator<Item = S>) -> Self {
+        self.kv_stores(names)
     }
 
     /// Require that queue `name` already exists.
@@ -286,6 +300,7 @@ pub struct SetupReport {
     pub schedules: Vec<AppliedScheduleTarget>,
 }
 
+#[allow(deprecated)]
 pub(crate) async fn run_setup(client: &Client, setup: Setup) -> Result<SetupReport, Error> {
     let ns = client.namespace();
 
@@ -322,10 +337,10 @@ pub(crate) async fn run_setup(client: &Client, setup: Setup) -> Result<SetupRepo
         }
     }
     if !need_kvs.is_empty() {
-        let existing: BTreeSet<String> = client.list_kvs().await?.into_iter().map(|k| k.name).collect();
+        let existing: BTreeSet<String> = client.list_kv_stores().await?.into_iter().map(|k| k.name).collect();
         for name in &need_kvs {
             if !existing.contains(name) {
-                missing.push(format!("key-value '{name}' (`ldp admin kv create {name} -n {ns}`)"));
+                missing.push(format!("KV store '{name}' (`ldp admin kv-store create {name} -n {ns}`)"));
             }
         }
     }
@@ -388,7 +403,7 @@ pub(crate) async fn run_setup(client: &Client, setup: Setup) -> Result<SetupRepo
 
     // 5. Ensure recurring schedules (read_write).
     for sched in setup.schedules {
-        let applied = client.ensure_schedule(&sched.name, sched.spec).await?;
+        let applied = client.schedule(&sched.name).ensure(sched.spec).await?;
         report.schedules.push(AppliedScheduleTarget { name: sched.name, applied });
     }
 
@@ -408,10 +423,12 @@ pub(crate) async fn run_setup(client: &Client, setup: Setup) -> Result<SetupRepo
 pub struct Provision {
     pub databases: Vec<(String, DatabaseSpec)>,
     pub catalogs: Vec<(String, CatalogSpec)>,
-    pub kvs: Vec<(String, KvSpec)>,
+    #[deprecated(note = "use `kv_store()` or `kv_stores()`")]
+    pub kvs: Vec<(String, KvStoreSpec)>,
     pub queues: Vec<(String, QueueSpec)>,
 }
 
+#[allow(deprecated)]
 impl Provision {
     pub fn new() -> Self {
         Self::default()
@@ -442,15 +459,27 @@ impl Provision {
     }
 
     /// Declare a key-value store with explicit settings.
-    pub fn kv(mut self, name: impl Into<String>, spec: KvSpec) -> Self {
+    pub fn kv_store(mut self, name: impl Into<String>, spec: KvStoreSpec) -> Self {
         self.kvs.push((name.into(), spec));
         self
     }
 
+    /// The older name of [`Provision::kv_store`].
+    #[deprecated(note = "use `kv_store`")]
+    pub fn kv(self, name: impl Into<String>, spec: KvStoreSpec) -> Self {
+        self.kv_store(name, spec)
+    }
+
     /// Declare one or more key-value stores with default durable settings.
-    pub fn kvs<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
-        self.kvs.extend(names.into_iter().map(|n| (n.into(), KvSpec::new())));
+    pub fn kv_stores<S: Into<String>>(mut self, names: impl IntoIterator<Item = S>) -> Self {
+        self.kvs.extend(names.into_iter().map(|n| (n.into(), KvStoreSpec::new())));
         self
+    }
+
+    /// The older name of [`Provision::kv_stores`].
+    #[deprecated(note = "use `kv_stores`")]
+    pub fn kvs<S: Into<String>>(self, names: impl IntoIterator<Item = S>) -> Self {
+        self.kv_stores(names)
     }
 
     /// Declare a queue with explicit settings (`QueueSpec::new(subjects)`).
@@ -465,13 +494,22 @@ impl Provision {
 pub struct ProvisionReport {
     pub databases: Vec<AppliedDatabase>,
     pub catalogs: Vec<AppliedCatalog>,
-    pub kvs: Vec<AppliedKv>,
+    #[deprecated(note = "use `kv_stores()`")]
+    pub kvs: Vec<AppliedKvStore>,
     pub queues: Vec<AppliedQueue>,
+}
+
+#[allow(deprecated)]
+impl ProvisionReport {
+    /// The KV stores the plan declares.
+    pub fn kv_stores(&self) -> &[AppliedKvStore] {
+        &self.kvs
+    }
 }
 
 /// Explicit namespace-admin handle obtained via [`Client::admin`].
 ///
-/// Groups infrastructure container mutations (databases, catalogs, key-values,
+/// Groups infrastructure container mutations (databases, catalogs, KV stores,
 /// queues) separately from everyday `read_write` application operations so
 /// bootstrap/provisioning code is visually and structurally distinct.
 #[derive(Clone, Copy)]
@@ -491,6 +529,7 @@ impl<'a> NamespaceAdmin<'a> {
 
     /// Idempotently create or update every container in `plan` (requires a
     /// namespace `admin` token; fails fast with `Error::Refused` otherwise).
+    #[allow(deprecated)]
     pub async fn provision(&self, plan: Provision) -> Result<ProvisionReport, Error> {
         let mut report = ProvisionReport::default();
         for (name, spec) in plan.databases {
@@ -500,7 +539,7 @@ impl<'a> NamespaceAdmin<'a> {
             report.catalogs.push(self.client.ensure_catalog(&name, spec).await?);
         }
         for (name, spec) in plan.kvs {
-            report.kvs.push(self.client.ensure_kv(&name, spec).await?);
+            report.kvs.push(self.client.ensure_kv_store(&name, spec).await?);
         }
         for (name, spec) in plan.queues {
             report.queues.push(self.client.ensure_queue(&name, spec).await?);
@@ -522,8 +561,14 @@ impl<'a> NamespaceAdmin<'a> {
 
 
     /// Delete a key-value store (`false` if already absent; namespace `admin`).
+    pub async fn delete_kv_store(&self, name: &str) -> Result<bool, Error> {
+        self.client.delete_kv_store(name).await
+    }
+
+    /// The older name of [`NamespaceAdmin::delete_kv_store`].
+    #[deprecated(note = "use `delete_kv_store`")]
     pub async fn delete_kv(&self, name: &str) -> Result<bool, Error> {
-        self.client.delete_kv(name).await
+        self.delete_kv_store(name).await
     }
 
 

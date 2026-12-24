@@ -18,7 +18,7 @@ pub enum ResourceOutcome {
     Unchanged,
 }
 
-/// Storage tier for a key-value or queue.
+/// Storage tier for a KV store or queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tier {
     Durable,
@@ -42,7 +42,7 @@ impl Tier {
     }
 }
 
-/// What a key-value does when it reaches `max_bytes`.
+/// What a KV store does when it reaches `max_bytes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WhenFull {
     Reject,
@@ -96,16 +96,16 @@ impl ReadReplicas {
     }
 }
 
-/// Desired settings for [`crate::Client::ensure_kv`].
+/// Desired settings for [`crate::Client::ensure_kv_store`].
 ///
 /// Any `None` field uses the default on creation (`durable`; replication
 /// inherited from the namespace, else surviving one node failure with no
 /// read replicas; no TTL/size limit, `reject`) and leaves the existing
-/// setting unchanged if the key-value already exists. Replication needs no
+/// setting unchanged if the KV store already exists. Replication needs no
 /// setting: copies follow the eligible nodes. A `tolerance` or
 /// `read_replicas` the nodes cannot hold now is refused.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct KvSpec {
+pub struct KvStoreSpec {
     pub tier: Option<Tier>,
     /// Node failures to survive (1 or 2).
     pub tolerance: Option<u8>,
@@ -122,7 +122,7 @@ pub struct KvSpec {
     pub publish_to: Option<Option<String>>,
 }
 
-impl KvSpec {
+impl KvStoreSpec {
     pub fn new() -> Self {
         Self::default()
     }
@@ -159,7 +159,7 @@ impl KvSpec {
         self
     }
     /// Publish KV mutations to `<prefix>.<op>` (`put`, `delete`, `expire`, `evict`).
-    /// Passing an empty string clears `publish_to` (same as [`KvSpec::no_publish`]).
+    /// Passing an empty string clears `publish_to` (same as [`KvStoreSpec::no_publish`]).
     pub fn publish_to(mut self, prefix: impl Into<String>) -> Self {
         let p = prefix.into();
         self.publish_to = Some(if p.is_empty() { None } else { Some(p) });
@@ -217,14 +217,14 @@ impl KvSpec {
     }
 }
 
-/// Metadata of a key-value in a namespace.
+/// Metadata of a KV store in a namespace.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KvInfo {
+pub struct KvStoreInfo {
     pub name: String,
     pub tier: Tier,
-    /// Set on the key-value itself (`None`: inherited).
+    /// Set on the KV store itself (`None`: inherited).
     pub tolerance: Option<u8>,
-    /// Set on the key-value itself (`None`: inherited).
+    /// Set on the KV store itself (`None`: inherited).
     pub read_replicas: Option<ReadReplicas>,
     pub ttl: Duration,
     pub max_bytes: u64,
@@ -234,12 +234,31 @@ pub struct KvInfo {
     pub created_by: String,
 }
 
-/// Result of [`crate::Client::ensure_kv`].
+/// Result of [`crate::Client::ensure_kv_store`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppliedKv {
+pub struct AppliedKvStore {
     pub outcome: ResourceOutcome,
-    pub kv: KvInfo,
+    #[deprecated(note = "use `kv_store()`")]
+    pub kv: KvStoreInfo,
 }
+
+impl AppliedKvStore {
+    /// The KV store as it is now.
+    #[allow(deprecated)]
+    pub fn kv_store(&self) -> &KvStoreInfo {
+        &self.kv
+    }
+}
+
+/// The older name of [`KvStoreSpec`].
+#[deprecated(note = "use `KvStoreSpec`")]
+pub type KvSpec = KvStoreSpec;
+/// The older name of [`KvStoreInfo`].
+#[deprecated(note = "use `KvStoreInfo`")]
+pub type KvInfo = KvStoreInfo;
+/// The older name of [`AppliedKvStore`].
+#[deprecated(note = "use `AppliedKvStore`")]
+pub type AppliedKv = AppliedKvStore;
 
 /// Token-bucket delivery rate limit applied to a queue or consumer.
 /// Per-interval token-bucket delivery limit (`max` messages per `per_ms` window, optional `burst`).
@@ -736,7 +755,7 @@ impl Missed {
     }
 }
 
-/// Desired settings for [`crate::Client::ensure_schedule`]: publish to
+/// Desired settings for [`crate::ScheduleHandle::ensure`]: publish to
 /// `subject` every interval (at multiples of it since the Unix epoch) or by
 /// a cron expression, once per tick across the cluster.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -865,7 +884,7 @@ pub struct ScheduleInfo {
     pub created_by: String,
 }
 
-/// Result of [`crate::Client::ensure_schedule`].
+/// Result of [`crate::ScheduleHandle::ensure`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedSchedule {
     pub outcome: ResourceOutcome,
@@ -1538,7 +1557,7 @@ fn parse_ts_default(v: &JVal, at_key: &str) -> crate::Timestamp {
     parse_opt_ts(v, at_key).unwrap_or(crate::Timestamp::UNIX_EPOCH)
 }
 
-fn parse_kv_val(v: &JVal) -> Result<KvInfo, String> {
+fn parse_kv_val(v: &JVal) -> Result<KvStoreInfo, String> {
     let name = v.get("name").and_then(JVal::as_str).ok_or("missing kv name")?.to_string();
     let tier = v.get("tier").and_then(JVal::as_str).and_then(Tier::parse).unwrap_or(Tier::Durable);
     let tolerance = v.get("tolerance").and_then(JVal::as_u64).map(|t| t as u8);
@@ -1549,7 +1568,7 @@ fn parse_kv_val(v: &JVal) -> Result<KvInfo, String> {
     let publish_to = v.get("publishTo").and_then(JVal::as_str).filter(|s| !s.is_empty()).map(str::to_string);
     let created_at = parse_ts_default(v, "createdAt");
     let created_by = v.get("createdBy").and_then(JVal::as_str).unwrap_or("").to_string();
-    Ok(KvInfo { name, tier, tolerance, read_replicas, ttl, max_bytes, when_full, publish_to, created_at, created_by })
+    Ok(KvStoreInfo { name, tier, tolerance, read_replicas, ttl, max_bytes, when_full, publish_to, created_at, created_by })
 }
 
 fn parse_rate_limit_val(v: &JVal) -> Option<RateLimit> {
@@ -1673,18 +1692,19 @@ fn parse_read_replicas(v: &JVal) -> Option<ReadReplicas> {
     }
 }
 
-pub(crate) fn parse_applied_kv(body: &[u8]) -> Result<AppliedKv, String> {
+#[allow(deprecated)]
+pub(crate) fn parse_applied_kv(body: &[u8]) -> Result<AppliedKvStore, String> {
     let root = Parser::new(body).parse_val()?;
     let outcome = parse_outcome(&root);
     let kv = parse_kv_val(root.get("kv").ok_or("missing kv field")?)?;
-    Ok(AppliedKv { outcome, kv })
+    Ok(AppliedKvStore { outcome, kv })
 }
 
-pub(crate) fn parse_kv(body: &[u8]) -> Result<KvInfo, String> {
+pub(crate) fn parse_kv(body: &[u8]) -> Result<KvStoreInfo, String> {
     parse_kv_val(&Parser::new(body).parse_val()?)
 }
 
-pub(crate) fn parse_kv_list(body: &[u8]) -> Result<Vec<KvInfo>, String> {
+pub(crate) fn parse_kv_list(body: &[u8]) -> Result<Vec<KvStoreInfo>, String> {
     let root = Parser::new(body).parse_val()?;
     let arr = root.get("kvs").and_then(JVal::as_arr).ok_or("missing kvs array")?;
     arr.iter().map(parse_kv_val).collect()
@@ -1995,7 +2015,7 @@ mod tests {
 
     #[test]
     fn kv_spec_and_parse_roundtrip() {
-        let spec = KvSpec::new()
+        let spec = KvStoreSpec::new()
             .memory()
             .tolerance(2)
             .read_replicas(ReadReplicas::All)
@@ -2007,18 +2027,18 @@ mod tests {
             spec.to_json().unwrap(),
             r#"{"tier":"memory","tolerance":2,"readReplicas":"all","ttlSecs":900,"maxBytes":1024,"whenFull":"evict","publishTo":"kv.sessions"}"#
         );
-        assert_eq!(KvSpec::new().no_publish().to_json().unwrap(), r#"{"publishTo":null}"#);
+        assert_eq!(KvStoreSpec::new().no_publish().to_json().unwrap(), r#"{"publishTo":null}"#);
         let parsed = parse_applied_kv(
             br#"{"applied":"created","kv":{"name":"sessions","tier":"memory","tolerance":2,"readReplicas":"all","ttlSecs":900,"maxBytes":1024,"whenFull":"evict","publishTo":"kv.sessions","createdAt":"2027-01-01T00:00:00Z","createdBy":"token:app"}}"#,
         )
         .unwrap();
         assert_eq!(parsed.outcome, ResourceOutcome::Created);
-        assert_eq!(parsed.kv.name, "sessions");
-        assert_eq!(parsed.kv.tier, Tier::Memory);
-        assert_eq!(parsed.kv.read_replicas, Some(ReadReplicas::All));
-        assert_eq!(parsed.kv.tolerance, Some(2));
-        assert_eq!(parsed.kv.when_full, WhenFull::Evict);
-        assert_eq!(parsed.kv.publish_to.as_deref(), Some("kv.sessions"));
+        assert_eq!(parsed.kv_store().name, "sessions");
+        assert_eq!(parsed.kv_store().tier, Tier::Memory);
+        assert_eq!(parsed.kv_store().read_replicas, Some(ReadReplicas::All));
+        assert_eq!(parsed.kv_store().tolerance, Some(2));
+        assert_eq!(parsed.kv_store().when_full, WhenFull::Evict);
+        assert_eq!(parsed.kv_store().publish_to.as_deref(), Some("kv.sessions"));
     }
 
     #[test]

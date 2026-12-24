@@ -833,33 +833,75 @@ impl DatabaseHandle {
         crate::migrate::Migrator::new(&self.client, &self.database, migrations)
     }
 
-    /// Inspect live outbox backlog, lane status, and recent drops for this database.
+    /// Inspect live outbox backlog, lane delivery metrics, and recent drops for this database.
     pub async fn outbox_status(&self) -> Result<crate::OutboxStatus, Error> {
-        self.client.outbox_status(&self.database).await
+        let db = crate::encode_path_segment(&self.database);
+        let answer = self.client.admin_request("GET", &crate::bound::admin_path(&["databases", &db, "outbox"]), Bytes::new()).await?;
+        if !answer.is_success() {
+            return Err(crate::admin_error(answer));
+        }
+        crate::resources::parse_outbox_status(&answer.body).map_err(Error::Invalid)
     }
 
-    /// Inspect `CREATE SYNC` status and schema compatibility diagnostics for this database.
+    /// Inspect live `CREATE SYNC` state, tracked counts, target collection health, and schema compatibility.
     pub async fn syncs_status(&self) -> Result<crate::SyncsStatus, Error> {
-        self.client.syncs_status(&self.database).await
+        let db = crate::encode_path_segment(&self.database);
+        let answer = self.client.admin_request("GET", &crate::bound::admin_path(&["databases", &db, "syncs"]), Bytes::new()).await?;
+        if !answer.is_success() {
+            return Err(crate::admin_error(answer));
+        }
+        crate::resources::parse_syncs_status(&answer.body).map_err(Error::Invalid)
     }
 
-    /// Alias for [`DatabaseHandle::syncs_status`].
+    /// The older name of [`DatabaseHandle::syncs_status`].
+    #[deprecated(note = "use `syncs_status`")]
     pub async fn sync_status(&self) -> Result<crate::SyncsStatus, Error> {
-        self.client.syncs_status(&self.database).await
+        self.syncs_status().await
     }
 
-    /// Wait until this database's outbox drains through `opts.lsn` (or current LSN).
+    /// Wait until this database's outbox has drained through `opts.lsn` (or current LSN), optionally following downstream sync targets.
     pub async fn wait_outbox(&self, opts: &crate::WaitOutboxOptions) -> Result<crate::WaitOutboxResult, Error> {
-        self.client.wait_outbox(&self.database, opts).await
+        let db = crate::encode_path_segment(&self.database);
+        let retry_for = std::time::Duration::from_millis(opts.timeout_ms.unwrap_or(10_000).saturating_add(5_000))
+            .max(std::time::Duration::from_secs(10));
+        let answer = self
+            .client
+            .admin_request_with_timeout(
+                "POST",
+                &crate::bound::admin_path(&["databases", &db, "outbox", "wait"]),
+                Bytes::from(opts.to_json()),
+                retry_for,
+            )
+            .await?;
+        if !answer.is_success() {
+            return Err(crate::admin_error(answer));
+        }
+        crate::resources::parse_wait_outbox_result(&answer.body).map_err(Error::Invalid)
     }
 
-    /// Wait until a named `CREATE SYNC` catches up through `opts.lsn` (or current LSN).
+    /// Wait until a named `CREATE SYNC` has caught up through `opts.lsn` (or current LSN).
     pub async fn wait_sync(
         &self,
         sync: &str,
         opts: &crate::WaitSyncOptions,
     ) -> Result<crate::WaitOutboxResult, Error> {
-        self.client.wait_sync(&self.database, sync, opts).await
+        let db = crate::encode_path_segment(&self.database);
+        let sync = crate::encode_path_segment(sync);
+        let retry_for = std::time::Duration::from_millis(opts.timeout_ms.unwrap_or(10_000).saturating_add(5_000))
+            .max(std::time::Duration::from_secs(10));
+        let answer = self
+            .client
+            .admin_request_with_timeout(
+                "POST",
+                &crate::bound::admin_path(&["databases", &db, "syncs", &sync, "wait"]),
+                Bytes::from(opts.to_json()),
+                retry_for,
+            )
+            .await?;
+        if !answer.is_success() {
+            return Err(crate::admin_error(answer));
+        }
+        crate::resources::parse_wait_outbox_result(&answer.body).map_err(Error::Invalid)
     }
 }
 

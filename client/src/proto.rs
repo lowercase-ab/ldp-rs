@@ -4,7 +4,7 @@
 //! frame   = u32 length (big endian, of everything after it) | u8 type | body
 //! str     = u16 length | UTF-8 bytes
 //! nodes   = u16 count | (str name | u8 n | (str client host:port)*n | u8 roles)*
-//!           roles: bits 1 key-values, 2 queues, 4 search, 8 db
+//!           roles: bits 1 KV stores, 2 queues, 4 search, 8 db
 //! headers = u16 count | (str name | str value)*
 //! reply   = str subject to reply to, empty for none
 //!
@@ -21,34 +21,34 @@
 //!   MSG       0x11  u32 sid | str subject | reply | headers | payload (rest of the frame)
 //!   NODES     0x12  nodes
 //!   ROUTES    0x14  u64 epoch | u16 count | (u8 component | str name | str leader node | u16 reader count | str reader node*)*
-//!                   component: 1 key-value, 2 queue, 3 locks, 4 database, 5 search;
+//!                   component: 1 KV store, 2 queue, 3 locks, 4 database, 5 search;
 //!                   leader empty: none right now (or search, which spreads reads across readers)
 //!   ERR       0x13  u16 code | str message
 //! both ways
 //!   PING      0x05
 //!   PONG      0x06
 //!
-//! key-values (request and answer, matched by request id)
-//!   KV_REQ    0x20  u32 request id | str key-value name | op
+//! KV stores (request and answer, matched by request id)
+//!   KV_REQ    0x20  u32 request id | str KV store name | op
 //!   KV_RESP   0x21  u32 request id | reply
 //!
 //!   bytes = u16 length | bytes          (keys)
 //!   blob  = u32 length | bytes          (values)
 //!   expect = u8 present | u64 version   (0: the key must not exist)
-//!   ttl    = u8 present | u32 seconds   (absent: the key-value's own; 0: forever)
+//!   ttl    = u8 present | u32 seconds   (absent: the KV store's own; 0: forever)
 //!
 //!   op    1 GET      bytes key (7: stale read from any replica)
 //!         2 PUT      bytes key | expect | ttl | headers | blob value (bit 0x80: sync to disk before ack)
 //!         3 DELETE   bytes key | expect (bit 0x80: sync to disk before ack)
 //!         5 SCAN     bytes start | bytes end | u32 limit   (empty end: no upper bound; 8: stale)
-//!         6 BATCH    u16 count | (str key-value | bytes key | u8 delete | expect | ttl | headers | blob value)* (bit 0x80: sync)
+//!         6 BATCH    u16 count | (str KV store | bytes key | u8 delete | expect | ttl | headers | blob value)* (bit 0x80: sync)
 //!   reply 0 ERROR    u8 code | str message
 //!         1 VALUE    u8 found | (u64 version | u64 time | headers | blob value)
 //!         2 VERSION  u64 version
 //!         3 VERSIONS u16 count | u64 version*
 //!         5 ENTRIES  u8 more | u32 count | (bytes key | u64 version | u64 time | headers | blob value)*
 //!
-//! queues (request and answer, matched by request id; errors as for key-values)
+//! queues (request and answer, matched by request id; errors as for KV stores)
 //!   Q_REQ     0x22  u32 request id | str queue name | op
 //!   Q_RESP    0x23  u32 request id | reply
 //!
@@ -95,7 +95,7 @@
 //!   ADMIN_RESP  0x2d  u32 request id | u16 HTTP status | blob body (JSON)
 //!
 //! locks (request and answer, matched by request id; errors as for
-//! key-values): read/write locks on names, one scope per namespace, led by
+//! KV stores): read/write locks on names, one scope per namespace, led by
 //! the node ROUTES names for component 3
 //!   LOCK_REQ    0x26  u32 request id | op
 //!   LOCK_RESP   0x27  u32 request id | reply
@@ -120,7 +120,7 @@
 //!
 //! **Routing.** Right after CONNECTED, and whenever placement changes, the
 //! server sends ROUTES: the leader/primary and caught-up `readers` for every
-//! key-value, queue, lock space, database and search group of the namespace,
+//! KV store, queue, lock space, database and search group of the namespace,
 //! with the epoch of the cluster state it was read from. Smart clients pin
 //! direct 0-hop connections to the leader for writes and strong reads, and
 //! round-robin across `readers` for stale KV reads, stale SQL reads and
@@ -140,7 +140,7 @@
 //! bytes so future versions can append fields without breaking older peers
 //! negotiating down to a shared version.
 //!
-//! **Headers** are metadata of a message, a queue message or a key-value
+//! **Headers** are metadata of a message, a queue message or a KV store
 //! write: name/value pairs, kept in order. Names are compared without regard
 //! to case; by convention they are lower case (`content-type`). A name may
 //! repeat. See [`Headers::validate`] for the limits.
@@ -264,22 +264,22 @@ pub const T_SEARCH_CHUNK: u8 = 0x2e;
 pub const T_TIMER_REQ: u8 = 0x2f;
 pub const T_TIMER_RESP: u8 = 0x30;
 
-/// There is no such key-value in the namespace.
+/// There is no such KV store in the namespace.
 pub const KV_NOT_FOUND: u8 = 1;
 /// The connection's role does not allow the operation.
 pub const KV_PERMISSION: u8 = 2;
 /// An expected version did not match; nothing was written.
 pub const KV_CONFLICT: u8 = 3;
-/// Nothing was done and it is safe to try again (the key-value has no
+/// Nothing was done and it is safe to try again (the KV store has no
 /// leader right now, for example during a failover).
 pub const KV_UNAVAILABLE: u8 = 4;
 /// The write may or may not have happened (its confirmation was lost).
 pub const KV_UNKNOWN: u8 = 5;
 pub const KV_INVALID: u8 = 6;
-/// The key-value is at its size limit and refuses writes that need more
+/// The KV store is at its size limit and refuses writes that need more
 /// room; nothing was written.
 pub const KV_FULL: u8 = 7;
-/// This node does not lead the key-value or queue: the message names the
+/// This node does not lead the KV store or queue: the message names the
 /// node that does (empty when none does right now). Nothing was done.
 pub const KV_MOVED: u8 = 8;
 
@@ -581,7 +581,7 @@ pub struct Connect {
     pub client_name: String,
 }
 
-/// Which node leads a key-value, queue, lock space, or database, and which
+/// Which node leads a KV store, queue, lock space, or database, and which
 /// nodes can serve stale reads or searches (`readers`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Route {
@@ -619,7 +619,7 @@ pub struct Connected {
 }
 
 /// A value and the version that wrote it. Versions grow with every write
-/// to the key-value's replication group; they are not counted per key.
+/// to the KV store's replication group; they are not counted per key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub version: u64,
@@ -646,10 +646,11 @@ impl Entry {
 /// One write of an atomic batch. `value: None` deletes the key. With
 /// `expect`, the write (and so the whole batch) only happens if the key is
 /// at that version; `Some(0)` means the key must not exist. `ttl` is the
-/// value's time to live in whole seconds, instead of the key-value's own
+/// value's time to live in whole seconds, instead of the KV store's own
 /// (`Some(Duration::ZERO)`: it never expires); a fraction of a second is refused.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct BatchItem {
+    /// The KV store's name, the same in every item of a batch.
     pub kv: String,
     pub key: Bytes,
     /// Kept with the value; ignored for a delete.
@@ -665,7 +666,7 @@ pub enum KvOp {
         key: Bytes,
         stale: bool,
     },
-    /// `ttl`: seconds the value lives, instead of the key-value's own
+    /// `ttl`: seconds the value lives, instead of the KV store's own
     /// (`Some(0)`: forever). `sync`: wait for durable `fdatasync` before acking.
     Put {
         key: Bytes,
@@ -687,7 +688,7 @@ pub enum KvOp {
         limit: u32,
         stale: bool,
     },
-    /// All of the writes or none, all to one key-value (each item names it).
+    /// All of the writes or none, all to one KV store (each item names it).
     Batch {
         items: Vec<BatchItem>,
         sync: bool,
@@ -997,7 +998,7 @@ pub const MAX_DELAY_MS: u64 = 30 * 24 * 3600 * 1000;
 pub const TICK_HEADER: &str = "ldp-tick";
 /// The header a schedule's tick carries: the schedule's name.
 pub const SCHEDULE_HEADER: &str = "ldp-schedule";
-/// Headers carried by messages published from a key-value (`publish_to`).
+/// Headers carried by messages published from a KV store (`publish_to`).
 pub const KV_HEADER: &str = "ldp-kv";
 pub const KEY_HEADER: &str = "ldp-key";
 pub const KEY_BASE64_HEADER: &str = "ldp-key-base64";
@@ -1510,18 +1511,27 @@ impl DeadLetterMeta {
 }
 
 /// Metadata of a key-value mutation carried on a subject or queue message
-/// published by a key-value with `publish_to` configured.
+/// published by a KV store with `publish_to` configured.
 ///
 /// The message's payload is the raw value bytes on [`KvEventOp::Put`] and empty
 /// on [`KvEventOp::Delete`], [`KvEventOp::Expire`], and [`KvEventOp::Evict`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvEvent {
+    #[deprecated(note = "use `kv_store()`")]
     pub kv: String,
     pub key: Bytes,
     pub op: KvEventOp,
     pub version: u64,
     /// UTC timestamp when the mutation occurred.
     pub time: crate::Timestamp,
+}
+
+impl KvEvent {
+    /// The KV store the entry is in.
+    #[allow(deprecated)]
+    pub fn kv_store(&self) -> &str {
+        &self.kv
+    }
 }
 
 /// What happened to a key-value entry.
@@ -1651,6 +1661,7 @@ impl KvEvent {
     /// Parse KV mutation metadata from the headers of a pub/sub [`crate::Message`]
     /// or queue [`Delivered`] message. Returns `None` if the headers do not
     /// represent a KV event.
+    #[allow(deprecated)]
     pub fn from_headers(headers: &Headers) -> Option<KvEvent> {
         let kv = headers.get(KV_HEADER)?.to_string();
         let key = if let Some(k) = headers.get(KEY_HEADER) {
@@ -4775,7 +4786,7 @@ mod tests {
         assert_eq!(h.get(KEY_HEADER), Some("users/42"));
         assert_eq!(h.get(KEY_BASE64_HEADER), None);
         let ev = KvEvent::from_headers(&h).unwrap();
-        assert_eq!(ev.kv, "users");
+        assert_eq!(ev.kv_store(), "users");
         assert_eq!(ev.key_str(), Some("users/42"));
         assert_eq!(ev.op, KvEventOp::Put);
         assert_eq!(ev.version, 7);
@@ -4790,7 +4801,7 @@ mod tests {
         assert!(h2.get(KEY_BASE64_HEADER).is_some());
         assert_eq!(h2.get(TIME_HEADER), Some("2023-11-14T22:13:25.123456Z"));
         let ev2 = KvEvent::from_headers(&h2).unwrap();
-        assert_eq!(ev2.kv, "raw");
+        assert_eq!(ev2.kv_store(), "raw");
         assert_eq!(ev2.key.as_ref(), bin);
         assert_eq!(ev2.op, KvEventOp::Expire);
         assert_eq!(ev2.version, 9);

@@ -40,6 +40,8 @@ pub const OP_IMPORT_DOCS: u8 = 10;
 pub const OP_SEARCH: u8 = 11;
 pub const OP_MULTI_SEARCH: u8 = 12;
 pub const OP_DIFF_SCHEMA: u8 = 13;
+pub const OP_CREATE_SNAPSHOT: u8 = 14;
+pub const OP_CLOSE_SNAPSHOT: u8 = 15;
 
 // --- Reply tags ---
 
@@ -54,6 +56,7 @@ pub const REPLY_IMPORT_RESULT: u8 = 7;
 pub const REPLY_SEARCH_RESULT: u8 = 8;
 pub const REPLY_MULTI_SEARCH_RESULT: u8 = 9;
 pub const REPLY_SCHEMA_DIFF: u8 = 10;
+pub const REPLY_SNAPSHOT: u8 = 11;
 
 // --- Chunk flags ---
 
@@ -584,6 +587,9 @@ pub struct SearchQuery {
     pub facets: Vec<FacetSpec>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
+    /// Search the catalog as it was when this snapshot was taken
+    /// (`Catalog::snapshot`) instead of as it is now.
+    pub snapshot: Option<String>,
 }
 
 impl SearchQuery {
@@ -841,9 +847,27 @@ pub enum SearchOp {
         name: String,
         fields: Vec<FieldSpec>,
     },
+    /// Keep the catalog's collections as they are now, for searches that
+    /// name the snapshot.
+    CreateSnapshot {
+        catalog: String,
+    },
+    CloseSnapshot {
+        catalog: String,
+        snapshot: String,
+    },
 }
 
 impl SearchOp {
+    /// The snapshot this operation is about: only the node that took it has it.
+    pub fn snapshot(&self) -> Option<&str> {
+        match self {
+            SearchOp::Search { query, .. } => query.snapshot.as_deref(),
+            SearchOp::CloseSnapshot { snapshot, .. } => Some(snapshot),
+            _ => None,
+        }
+    }
+
     /// Target catalog name for routing (`None` for multi-search across catalogs).
     pub fn catalog(&self) -> Option<&str> {
         match self {
@@ -858,7 +882,9 @@ impl SearchOp {
             | SearchOp::DeleteWhere { catalog, .. }
             | SearchOp::ImportDocs { catalog, .. }
             | SearchOp::Search { catalog, .. }
-            | SearchOp::DiffSchema { catalog, .. } => Some(catalog.as_str()),
+            | SearchOp::DiffSchema { catalog, .. }
+            | SearchOp::CreateSnapshot { catalog }
+            | SearchOp::CloseSnapshot { catalog, .. } => Some(catalog.as_str()),
             SearchOp::MultiSearch { searches } => {
                 let first = searches.first()?;
                 if first.namespace.is_none()
@@ -882,6 +908,8 @@ impl SearchOp {
                 | SearchOp::Search { .. }
                 | SearchOp::MultiSearch { .. }
                 | SearchOp::DiffSchema { .. }
+                | SearchOp::CreateSnapshot { .. }
+                | SearchOp::CloseSnapshot { .. }
         )
     }
 
@@ -1002,6 +1030,15 @@ impl SearchOp {
                 put_vstr(buf, name);
                 put_field_specs(buf, fields);
             }
+            SearchOp::CreateSnapshot { catalog } => {
+                buf.put_u8(OP_CREATE_SNAPSHOT);
+                put_vstr(buf, catalog);
+            }
+            SearchOp::CloseSnapshot { catalog, snapshot } => {
+                buf.put_u8(OP_CLOSE_SNAPSHOT);
+                put_vstr(buf, catalog);
+                put_vstr(buf, snapshot);
+            }
         }
     }
 
@@ -1084,6 +1121,10 @@ impl SearchOp {
                 let fields = get_field_specs(&mut data, 0)?;
                 SearchOp::DiffSchema { catalog, name, fields }
             }
+            OP_CREATE_SNAPSHOT => SearchOp::CreateSnapshot { catalog: get_vstr(&mut data)? },
+            OP_CLOSE_SNAPSHOT => {
+                SearchOp::CloseSnapshot { catalog: get_vstr(&mut data)?, snapshot: get_vstr(&mut data)? }
+            }
             _ => return Err(ProtoError::Invalid("unknown search op")),
         };
         Ok(op)
@@ -1117,6 +1158,11 @@ pub enum SearchReply {
         results: Vec<Result<SearchResult, SearchWireError>>,
     },
     SchemaDiff(SchemaDiff),
+    /// A snapshot was taken; it ends after `idle_timeout_ms` without a request.
+    Snapshot {
+        id: String,
+        idle_timeout_ms: u32,
+    },
 }
 
 impl SearchReply {
@@ -1129,6 +1175,7 @@ impl SearchReply {
             SearchReply::Error(e) => 16 + e.message.len(),
             SearchReply::Collections(cols) => cols.len().saturating_mul(64).saturating_add(16).min(1024 * 1024),
             SearchReply::Collection(_) | SearchReply::Ensured { .. } | SearchReply::SchemaDiff(_) => 256,
+            SearchReply::Snapshot { id, .. } => id.len() + 8,
             SearchReply::Deleted { .. } => 8,
             SearchReply::Doc { found, doc } => if *found { doc.len().saturating_add(16) } else { 8 },
             SearchReply::DeletedCount { .. } => 16,
@@ -1263,6 +1310,11 @@ impl SearchReply {
                 }
                 put_vstrs(buf, &d.unchanged);
             }
+            SearchReply::Snapshot { id, idle_timeout_ms } => {
+                buf.put_u8(REPLY_SNAPSHOT);
+                put_vstr(buf, id);
+                buf.put_u32(*idle_timeout_ms);
+            }
         }
     }
 
@@ -1354,6 +1406,9 @@ impl SearchReply {
                     unchanged,
                     reindex_required,
                 })
+            }
+            REPLY_SNAPSHOT => {
+                SearchReply::Snapshot { id: get_vstr(&mut data)?, idle_timeout_ms: get_u32(&mut data)? }
             }
             _ => return Err(ProtoError::Invalid("unknown search reply")),
         };
@@ -1742,6 +1797,9 @@ fn put_search_query(buf: &mut BytesMut, q: &SearchQuery) {
     if !q.link.is_empty() {
         flags |= 1 << 12;
     }
+    if q.snapshot.is_some() {
+        flags |= 1 << 13;
+    }
     buf.put_u16(flags);
     if let Some(s) = &q.q {
         put_vstr(buf, s);
@@ -1846,6 +1904,9 @@ fn put_search_query(buf: &mut BytesMut, q: &SearchQuery) {
             put_vstrs(buf, &l.fields);
         }
     }
+    if let Some(s) = &q.snapshot {
+        put_vstr(buf, s);
+    }
 }
 
 fn get_search_query(data: &mut Bytes) -> Result<SearchQuery, ProtoError> {
@@ -1943,7 +2004,23 @@ fn get_search_query(data: &mut Bytes) -> Result<SearchQuery, ProtoError> {
     } else {
         Vec::new()
     };
-    Ok(SearchQuery { q, query_by, where_clause, params, sort, vector, include, exclude, join, link, facets, limit, offset })
+    let snapshot = if (flags & (1 << 13)) != 0 { Some(get_vstr(data)?) } else { None };
+    Ok(SearchQuery {
+        q,
+        query_by,
+        where_clause,
+        params,
+        sort,
+        vector,
+        include,
+        exclude,
+        join,
+        link,
+        facets,
+        limit,
+        offset,
+        snapshot,
+    })
 }
 
 fn put_search_result(buf: &mut BytesMut, r: &SearchResult) {
@@ -2131,6 +2208,27 @@ mod tests {
                 .offset(5),
         };
         assert_eq!(SearchOp::decode(query_op.encode()).unwrap(), query_op);
+
+        // The same bytes as the TypeScript and Bun clients' tests have.
+        let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let in_snapshot = SearchOp::Search {
+            catalog: "shop".into(),
+            collection: "p".into(),
+            query: SearchQuery { snapshot: Some("1-ab".into()), ..SearchQuery::new().limit(5) },
+        };
+        assert_eq!(hex(&in_snapshot.encode()), "0b0473686f70017024000504312d6162");
+        let create = SearchOp::CreateSnapshot { catalog: "shop".into() };
+        assert_eq!(hex(&create.encode()), "0e0473686f70");
+        let close = SearchOp::CloseSnapshot { catalog: "shop".into(), snapshot: "1-ab".into() };
+        assert_eq!(hex(&close.encode()), "0f0473686f7004312d6162");
+        assert_eq!((create.snapshot(), close.snapshot(), in_snapshot.snapshot()), (None, Some("1-ab"), Some("1-ab")));
+        for op in [in_snapshot, create, close] {
+            assert!(op.is_read() && op.catalog() == Some("shop"));
+            assert_eq!(SearchOp::decode(op.encode()).unwrap(), op);
+        }
+        let taken = SearchReply::Snapshot { id: "1-ab".into(), idle_timeout_ms: 60_000 };
+        assert_eq!(hex(&taken.encode()), "0b04312d61620000ea60");
+        assert_eq!(SearchReply::decode(taken.encode()).unwrap(), taken);
 
         let reply = SearchReply::SearchResult(SearchResult {
             found: 42,

@@ -1043,7 +1043,7 @@ async fn consume(shared: Arc<Shared>, kind: String, f: WorkflowFn, mut stop: wat
     let prefix = format!("wf.{VERSION}.wake.{kind}.");
     let name = worker_consumer(&kind);
     // One wake at a time, and only once a slot is free: nothing waits leased in a buffer.
-    let mut consumer = shared.worker.client.consumer(&shared.worker.queue, &name).filter(format!("{prefix}>")).batch(1);
+    let mut consumer = shared.worker.client.queue(&shared.worker.queue).consumer(&name).filter(format!("{prefix}>")).batch(1);
     while !*stop.borrow() {
         let permit = tokio::select! {
             p = Arc::clone(&shared.slots).acquire_owned() => match p { Ok(p) => p, Err(_) => break },
@@ -1069,7 +1069,7 @@ async fn consume(shared: Arc<Shared>, kind: String, f: WorkflowFn, mut stop: wat
         let kind = kind.clone();
         let prefix = prefix.clone();
         tokio::spawn(async move {
-            let acker = shared.worker.client.consumer(&shared.worker.queue, &worker_consumer(&kind));
+            let acker = shared.worker.client.queue(&shared.worker.queue).consumer(&worker_consumer(&kind));
             let seq = m.seq;
             if let Err(e) = handle(&shared, &kind, &f, &acker, &prefix, m).await {
                 tracing::debug!("ldp workflows: handling a wake of {kind}: {e}");

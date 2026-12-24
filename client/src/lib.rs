@@ -2,7 +2,7 @@
 //!
 //! A [`Client`] is bound to one namespace. It connects to any of its seed
 //! nodes (in random order), learns the cluster's live node list and which
-//! node leads each key-value and queue from the server, and reconnects to
+//! node leads each KV store and queue from the server, and reconnects to
 //! another node on its own when its node goes away, subscribing again.
 //! Subjects work through any node. Key-value requests, and fetching from and
 //! acknowledging to queues, go straight to the node that leads them, over a
@@ -64,9 +64,11 @@ pub use timestamp::{ParseTimestampError, Timestamp};
 pub use ldp_client_macros::{
     migrations, query, query_as, query_file, query_file_as, query_file_scalar, query_scalar,
 };
+#[allow(deprecated)]
+pub use resources::{AppliedKv, KvInfo, KvSpec};
 pub use resources::{
-    AppliedCatalog, AppliedDatabase, AppliedKv, AppliedQueue, AppliedSchedule, CatalogInfo, CatalogSpec, ConsumerInfo,
-    DatabaseInfo, DatabaseSpec, DeleteResult, FollowedOutboxResult, KvInfo, KvSpec, Missed, OutboxDrop,
+    AppliedCatalog, AppliedDatabase, AppliedKvStore, AppliedQueue, AppliedSchedule, CatalogInfo, CatalogSpec, ConsumerInfo,
+    DatabaseInfo, DatabaseSpec, DeleteResult, FollowedOutboxResult, KvStoreInfo, KvStoreSpec, Missed, OutboxDrop,
     OutboxLaneStatus, OutboxStatus, PeekOptions, PeekResult, PurgeOptions, PurgeResult, QueueControls, QueueInfo,
     QueueSpec, RateLimit, ReadReplicas, RequeueError, RequeueOptions, RequeueResult, ResourceOutcome, ScheduleInfo,
     ScheduleSpec, SyncColumn, SyncDep, SyncDiagnostic, SyncStatus, SyncTargetStatus, SyncsStatus, Tier,
@@ -139,7 +141,7 @@ pub enum Error {
     /// An expected version did not match; nothing was written.
     #[error("conflict: {0}")]
     Conflict(String),
-    /// The key-value could not take the request; nothing was done.
+    /// The KV store could not take the request; nothing was done.
     #[error("unavailable: {0}")]
     Unavailable(String),
     /// The write may or may not have happened.
@@ -147,7 +149,7 @@ pub enum Error {
     Unknown(String),
     #[error("not found: {0}")]
     NotFound(String),
-    /// The key-value is at its size limit and refuses writes that need more
+    /// The KV store is at its size limit and refuses writes that need more
     /// room; nothing was written.
     #[error("full: {0}")]
     Full(String),
@@ -259,7 +261,7 @@ pub struct Options {
     pub name: String,
     pub connect_timeout: Duration,
     /// Stay on the seed nodes: no others are tried. Used for the
-    /// connections to the nodes that lead key-values and queues.
+    /// connections to the nodes that lead KV stores and queues.
     pub pinned: bool,
     /// The fingerprint of the cluster's root certificate, from the
     /// connection string's `?pin=` (see [`tls`]): connections are TLS, to
@@ -430,7 +432,7 @@ impl Message {
 /// [`Client::publish`] waits for them to be sent.
 const MAX_PENDING: usize = 4 << 20;
 
-/// A request waiting for its answer (other than a key-value's, queue's, sql's or search's).
+/// A request waiting for its answer (other than a KV store's, queue's, sql's or search's).
 enum Pending {
     Admin(oneshot::Sender<AdminAnswer>),
     Lock(oneshot::Sender<LockReply>),
@@ -526,8 +528,8 @@ impl SqlCancelHandle {
     }
 }
 
-/// Row-batch stream for a SQL query (`Client::sql_stream`,
-/// `DatabaseHandle::sql_stream`, `SqlTx::sql_stream`).
+/// Row-batch stream for a SQL query (`DatabaseHandle::sql_stream`,
+/// `SqlTx::sql_stream`).
 ///
 /// Yields complete row batches (~512 KiB per wire frame; oversized single rows
 /// are reassembled and yielded as 1-row batches). Dropping an unfinished
@@ -1106,7 +1108,7 @@ pub struct Client {
     tx: mpsc::Sender<(Bytes, Cmd)>,
     shared: Arc<Shared>,
     opts: Arc<Options>,
-    /// Connections to the nodes that lead key-values and queues, by node name.
+    /// Connections to the nodes that lead KV stores and queues, by node name.
     peers: Arc<tokio::sync::Mutex<FxHashMap<String, Client>>>,
     /// Lock-free snapshot of `peers` for fast-path KV routing.
     peers_snap: Arc<ArcSwap<FxHashMap<String, Client>>>,
@@ -1486,20 +1488,26 @@ impl Client {
         self.shared.last_error.lock().take()
     }
 
-    /// A key-value of this connection's namespace.
-    pub fn kv(&self, name: &str) -> Kv {
-        Kv { client: self.clone(), name: name.to_string() }
+    /// A KV store of this connection's namespace.
+    pub fn kv_store(&self, name: &str) -> KvStore {
+        KvStore { client: self.clone(), name: name.to_string() }
     }
 
-    /// Write to several keys of one key-value atomically: all of the writes
-    /// happen or none. Every item names the same key-value.
-    /// Returns the version each write got.
+    /// The older name of [`Client::kv_store`].
+    #[deprecated(note = "use `kv_store`")]
+    pub fn kv(&self, name: &str) -> KvStore {
+        self.kv_store(name)
+    }
+
+    /// The older way to write [`KvStore::batch`]: every item names the same KV
+    /// store.
+    #[deprecated(note = "use `kv_store(name).batch(…)`")]
     pub async fn kv_batch(&self, items: Vec<BatchItem>) -> Result<Vec<u64>, Error> {
         self.kv_batch_with(items, false).await
     }
 
-    /// Like [`Client::kv_batch`], waiting until every durable replica has
-    /// `fdatasync`ed the batch to disk before answering.
+    /// The older way to write [`KvStore::batch_sync`].
+    #[deprecated(note = "use `kv_store(name).batch_sync(…)`")]
     pub async fn kv_batch_sync(&self, items: Vec<BatchItem>) -> Result<Vec<u64>, Error> {
         self.kv_batch_with(items, true).await
     }
@@ -1667,7 +1675,7 @@ impl Client {
                         if hops <= 3 && !message.is_empty() {
                             continue;
                         }
-                        Error::Unavailable(format!("the key-value moved to {message}"))
+                        Error::Unavailable(format!("the KV store moved to {message}"))
                     }
                     Ok(Ok(KvReply::Error { code: proto::KV_UNAVAILABLE, message })) => Error::Unavailable(message),
                     Ok(Ok(KvReply::Error { code, message })) => {
@@ -2185,7 +2193,7 @@ impl Client {
 
     /// Return an explicit namespace-admin handle ([`NamespaceAdmin`]) for
     /// provisioning or deleting durable infrastructure containers (databases,
-    /// catalogs, key-values, queues). Requires a namespace `admin` token.
+    /// catalogs, KV stores, queues). Requires a namespace `admin` token.
     pub fn admin(&self) -> NamespaceAdmin<'_> {
         NamespaceAdmin::new(self)
     }
@@ -2435,68 +2443,33 @@ impl Client {
         .await
     }
 
-    /// Inspect live outbox backlog, lane delivery metrics, and recent drops for a SQL database.
+    /// The older way to write [`DatabaseHandle::outbox_status`].
+    #[deprecated(note = "use `db(name).outbox_status()`")]
     pub async fn outbox_status(&self, database: &str) -> Result<OutboxStatus, Error> {
-        let db = encode_path_segment(database);
-        let answer = self.admin_request("GET", &bound::admin_path(&["databases", &db, "outbox"]), Bytes::new()).await?;
-        if !answer.is_success() {
-            return Err(admin_error(answer));
-        }
-        resources::parse_outbox_status(&answer.body).map_err(Error::Invalid)
+        self.db(database).outbox_status().await
     }
 
-    /// Inspect live `CREATE SYNC` state, tracked counts, target collection health, and schema compatibility.
+    /// The older way to write [`DatabaseHandle::syncs_status`].
+    #[deprecated(note = "use `db(name).syncs_status()`")]
     pub async fn syncs_status(&self, database: &str) -> Result<SyncsStatus, Error> {
-        let db = encode_path_segment(database);
-        let answer = self.admin_request("GET", &bound::admin_path(&["databases", &db, "syncs"]), Bytes::new()).await?;
-        if !answer.is_success() {
-            return Err(admin_error(answer));
-        }
-        resources::parse_syncs_status(&answer.body).map_err(Error::Invalid)
+        self.db(database).syncs_status().await
     }
 
-    /// Wait until a SQL database's outbox has drained through `opts.lsn` (or current LSN), optionally following downstream sync targets.
+    /// The older way to write [`DatabaseHandle::wait_outbox`].
+    #[deprecated(note = "use `db(name).wait_outbox(…)`")]
     pub async fn wait_outbox(&self, database: &str, opts: &WaitOutboxOptions) -> Result<WaitOutboxResult, Error> {
-        let db = encode_path_segment(database);
-        let retry_for = Duration::from_millis(opts.timeout_ms.unwrap_or(10_000).saturating_add(5_000))
-            .max(Duration::from_secs(10));
-        let answer = self
-            .admin_request_with_timeout(
-                "POST",
-                &bound::admin_path(&["databases", &db, "outbox", "wait"]),
-                Bytes::from(opts.to_json()),
-                retry_for,
-            )
-            .await?;
-        if !answer.is_success() {
-            return Err(admin_error(answer));
-        }
-        resources::parse_wait_outbox_result(&answer.body).map_err(Error::Invalid)
+        self.db(database).wait_outbox(opts).await
     }
 
-    /// Wait until a named `CREATE SYNC` has caught up through `opts.lsn` (or current LSN).
+    /// The older way to write [`DatabaseHandle::wait_sync`].
+    #[deprecated(note = "use `db(name).wait_sync(…)`")]
     pub async fn wait_sync(
         &self,
         database: &str,
         sync: &str,
         opts: &WaitSyncOptions,
     ) -> Result<WaitOutboxResult, Error> {
-        let db = encode_path_segment(database);
-        let sync = encode_path_segment(sync);
-        let retry_for = Duration::from_millis(opts.timeout_ms.unwrap_or(10_000).saturating_add(5_000))
-            .max(Duration::from_secs(10));
-        let answer = self
-            .admin_request_with_timeout(
-                "POST",
-                &bound::admin_path(&["databases", &db, "syncs", &sync, "wait"]),
-                Bytes::from(opts.to_json()),
-                retry_for,
-            )
-            .await?;
-        if !answer.is_success() {
-            return Err(admin_error(answer));
-        }
-        resources::parse_wait_outbox_result(&answer.body).map_err(Error::Invalid)
+        self.db(database).wait_sync(sync, opts).await
     }
 
     /// Publish `payload` to `subject` later: after `opts.delay`, or at
@@ -2597,29 +2570,10 @@ impl Client {
         .await
     }
 
-    /// Declaratively ensure a schedule exists in this namespace with these
-    /// settings (requires namespace `read_write` role): the cluster publishes to
-    /// its subject once per tick, from one node. A change starts its ticks
-    /// afresh.
-    pub async fn ensure_schedule(&self, name: &str, spec: ScheduleSpec) -> Result<AppliedSchedule, Error> {
-        let answer = self.admin_request("PUT", &bound::admin_path(&["schedules", name]), Bytes::from(spec.to_json()?)).await?;
-        if answer.is_success() {
-            resources::parse_applied_schedule(&answer.body).map_err(Error::Invalid)
-        } else {
-            Err(admin_error(answer))
-        }
-    }
-
-    /// Inspect one schedule in this namespace (`None` if it does not exist).
-    pub async fn get_schedule(&self, name: &str) -> Result<Option<ScheduleInfo>, Error> {
-        let answer = self.admin_request("GET", &bound::admin_path(&["schedules", name]), Bytes::new()).await?;
-        if answer.is_success() {
-            resources::parse_schedule(&answer.body).map(Some).map_err(Error::Invalid)
-        } else if answer.status == 404 {
-            Ok(None)
-        } else {
-            Err(admin_error(answer))
-        }
+    /// Open a handle to schedule `name` in this namespace: create or update it,
+    /// inspect it, pause and resume it, run it now, or delete it.
+    pub fn schedule(&self, name: impl Into<String>) -> ScheduleHandle {
+        ScheduleHandle { client: self.clone(), name: name.into() }
     }
 
     /// List the schedules of this namespace, with their state.
@@ -2632,51 +2586,51 @@ impl Client {
         }
     }
 
-    /// Delete a schedule (requires namespace `read_write` role): false if it did not exist.
+    /// The older way to write [`ScheduleHandle::ensure`].
+    #[deprecated(note = "use `schedule(name).ensure(…)`")]
+    pub async fn ensure_schedule(&self, name: &str, spec: ScheduleSpec) -> Result<AppliedSchedule, Error> {
+        self.schedule(name).ensure(spec).await
+    }
+
+    /// The older way to write [`ScheduleHandle::info`].
+    #[deprecated(note = "use `schedule(name).info()`")]
+    pub async fn get_schedule(&self, name: &str) -> Result<Option<ScheduleInfo>, Error> {
+        self.schedule(name).info().await
+    }
+
+    /// The older way to write [`ScheduleHandle::delete`].
+    #[deprecated(note = "use `schedule(name).delete()`")]
     pub async fn delete_schedule(&self, name: &str) -> Result<bool, Error> {
-        let answer = self.admin_request("DELETE", &bound::admin_path(&["schedules", name]), Bytes::new()).await?;
-        if answer.is_success() {
-            Ok(true)
-        } else if answer.status == 404 {
-            Ok(false)
-        } else {
-            Err(admin_error(answer))
-        }
+        self.schedule(name).delete().await
     }
 
-    /// Pause a schedule (requires namespace `read_write` role).
+    /// The older way to write [`ScheduleHandle::pause`].
+    #[deprecated(note = "use `schedule(name).pause()`")]
     pub async fn pause_schedule(&self, name: &str) -> Result<ScheduleInfo, Error> {
-        self.schedule_action(name, "pause").await
+        self.schedule(name).pause().await
     }
 
-    /// Resume a paused schedule, from its next tick (requires namespace `read_write` role).
+    /// The older way to write [`ScheduleHandle::resume`].
+    #[deprecated(note = "use `schedule(name).resume()`")]
     pub async fn resume_schedule(&self, name: &str) -> Result<ScheduleInfo, Error> {
-        self.schedule_action(name, "resume").await
+        self.schedule(name).resume().await
     }
 
-    /// Publish a schedule's message now, outside its ticks (read-write access).
+    /// The older way to write [`ScheduleHandle::run`].
+    #[deprecated(note = "use `schedule(name).run()`")]
     pub async fn run_schedule(&self, name: &str) -> Result<ScheduleInfo, Error> {
-        self.schedule_action(name, "run").await
+        self.schedule(name).run().await
     }
 
-    async fn schedule_action(&self, name: &str, action: &str) -> Result<ScheduleInfo, Error> {
-        let answer = self.admin_request("POST", &bound::admin_path(&["schedules", name, action]), Bytes::new()).await?;
-        if answer.is_success() {
-            resources::parse_schedule(&answer.body).map_err(Error::Invalid)
-        } else {
-            Err(admin_error(answer))
-        }
-    }
-
-    /// Declaratively ensure a key-value exists in this namespace with the
+    /// Declaratively ensure a KV store exists in this namespace with the
     /// specified settings (requires namespace `admin` role).
     ///
-    /// Creates the key-value if missing, updates mutable settings (`ttl`,
+    /// Creates the KV store if missing, updates mutable settings (`ttl`,
     /// `max_bytes`, `when_full`, `tolerance`, `read_replicas`) if changed, or
     /// returns [`ResourceOutcome::Unchanged`]. Returns [`Error::Conflict`] if
     /// `tier` differs from the existing KV. Replication needs no setting:
     /// copies follow the eligible nodes.
-    pub(crate) async fn ensure_kv(&self, name: &str, spec: KvSpec) -> Result<AppliedKv, Error> {
+    pub(crate) async fn ensure_kv_store(&self, name: &str, spec: KvStoreSpec) -> Result<AppliedKvStore, Error> {
         let answer = self.admin_request("PUT", &bound::admin_path(&["kvs", name]), Bytes::from(spec.to_json()?)).await?;
         if answer.is_success() {
             resources::parse_applied_kv(&answer.body).map_err(Error::Invalid)
@@ -2685,8 +2639,8 @@ impl Client {
         }
     }
 
-    /// Inspect one key-value in this namespace (`None` if it does not exist).
-    pub async fn get_kv(&self, name: &str) -> Result<Option<KvInfo>, Error> {
+    /// Inspect one KV store in this namespace (`None` if it does not exist).
+    pub async fn get_kv_store(&self, name: &str) -> Result<Option<KvStoreInfo>, Error> {
         let answer = self.admin_request("GET", &bound::admin_path(&["kvs", name]), Bytes::new()).await?;
         if answer.is_success() {
             resources::parse_kv(&answer.body).map(Some).map_err(Error::Invalid)
@@ -2697,8 +2651,21 @@ impl Client {
         }
     }
 
-    /// List key-values in this namespace.
-    pub async fn list_kvs(&self) -> Result<Vec<KvInfo>, Error> {
+    /// The older name of [`Client::get_kv_store`].
+    #[deprecated(note = "use `get_kv_store`")]
+    pub async fn get_kv(&self, name: &str) -> Result<Option<KvStoreInfo>, Error> {
+        self.get_kv_store(name).await
+    }
+
+    /// The older name of [`Client::list_kv_stores`].
+    #[deprecated(note = "use `list_kv_stores`")]
+    pub async fn list_kvs(&self) -> Result<Vec<KvStoreInfo>, Error> {
+        self.list_kv_stores().await
+    }
+
+    /// List KV stores in this namespace.
+    pub async fn list_kv_stores(&self) -> Result<Vec<KvStoreInfo>, Error> {
+        // The older path: servers up to 0.2.5 do not know `/kv-stores`.
         let answer = self.admin_request("GET", "/kvs", Bytes::new()).await?;
         if answer.is_success() {
             resources::parse_kv_list(&answer.body).map_err(Error::Invalid)
@@ -2707,9 +2674,9 @@ impl Client {
         }
     }
 
-    /// Delete a key-value from this namespace (requires namespace `admin` role).
+    /// Delete a KV store from this namespace (requires namespace `admin` role).
     /// Returns `Ok(true)` if deleted, or `Ok(false)` if it did not exist.
-    pub(crate) async fn delete_kv(&self, name: &str) -> Result<bool, Error> {
+    pub(crate) async fn delete_kv_store(&self, name: &str) -> Result<bool, Error> {
         let answer = self.admin_request("DELETE", &bound::admin_path(&["kvs", name]), Bytes::new()).await?;
         if answer.is_success() {
             Ok(true)
@@ -3134,18 +3101,10 @@ impl Client {
         QueueHandle { client: self.clone(), name: name.into() }
     }
 
-    /// Consume a queue under a consumer name. Clients using the same name
-    /// share the messages between them; different names each get them all.
+    /// The older way to write [`QueueHandle::consumer`].
+    #[deprecated(note = "use `queue(name).consumer(…)`")]
     pub fn consumer(&self, queue: &str, name: &str) -> Consumer {
-        Consumer {
-            client: self.clone(),
-            queue: queue.to_string(),
-            name: name.to_string(),
-            ready: VecDeque::new(),
-            batch: 64,
-            from_new: false,
-            filter: String::new(),
-        }
+        self.queue(queue).consumer(name)
     }
 
     async fn queue_request(&self, queue: &str, op: QueueOp, repeatable: bool) -> Result<QueueReply, Error> {
@@ -3383,7 +3342,7 @@ impl std::ops::Deref for FastTarget<'_> {
     }
 }
 
-/// Result of an atomic [`Kv::incr`] / [`Kv::decr`] counter update.
+/// Result of an atomic [`KvStore::incr`] / [`KvStore::decr`] counter update.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IncrResult {
     /// The new counter value after applying the delta.
@@ -3392,14 +3351,60 @@ pub struct IncrResult {
     pub version: u64,
 }
 
-/// A key-value: versioned values under ordered keys.
+/// A KV store: entries (a value and its version) under ordered keys.
 #[derive(Clone)]
-pub struct Kv {
+pub struct KvStore {
     client: Client,
     name: String,
 }
 
-impl Kv {
+/// One write of a [`KvStore::batch`]: a value for a key, or its delete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvWrite {
+    key: Bytes,
+    value: Option<Bytes>,
+    headers: Headers,
+    expect: Option<u64>,
+    ttl: Option<Duration>,
+}
+
+impl KvWrite {
+    /// Write `value` to `key`.
+    pub fn put(key: impl Into<Bytes>, value: impl Into<Bytes>) -> KvWrite {
+        KvWrite { key: key.into(), value: Some(value.into()), headers: Headers::new(), expect: None, ttl: None }
+    }
+
+    /// Delete `key`.
+    pub fn delete(key: impl Into<Bytes>) -> KvWrite {
+        KvWrite { key: key.into(), value: None, headers: Headers::new(), expect: None, ttl: None }
+    }
+
+    /// Only write, and so only do the whole batch, if the key is at `version`
+    /// (0: it must not exist).
+    pub fn expect(mut self, version: u64) -> KvWrite {
+        self.expect = Some(version);
+        self
+    }
+
+    /// The value's time to live in whole seconds, instead of the KV store's
+    /// own (zero: it never expires).
+    pub fn ttl(mut self, ttl: Duration) -> KvWrite {
+        self.ttl = Some(ttl);
+        self
+    }
+
+    /// Headers kept with the value.
+    pub fn headers(mut self, headers: Headers) -> KvWrite {
+        self.headers = headers;
+        self
+    }
+}
+
+/// The older name of [`KvStore`].
+#[deprecated(note = "use `KvStore`")]
+pub type Kv = KvStore;
+
+impl KvStore {
     fn unexpected<T>() -> Result<T, Error> {
         Err(Error::Invalid("unexpected reply".into()))
     }
@@ -3462,8 +3467,8 @@ impl Kv {
     }
 
     /// Write a value that expires after `ttl` (whole seconds), instead of
-    /// after the key-value's own time to live; `Duration::ZERO`: never.
-    /// `expect` as for [`Kv::put_if`].
+    /// after the KV store's own time to live; `Duration::ZERO`: never.
+    /// `expect` as for [`KvStore::put_if`].
     pub async fn put_for(
         &self,
         key: impl AsRef<[u8]>,
@@ -3483,7 +3488,7 @@ impl Kv {
 
     /// Write a value with headers (kept with this revision, and returned by
     /// reads and change feeds), optionally only if the key is at version
-    /// `expect` and with a time to live of its own (as for [`Kv::put_for`]);
+    /// `expect` and with a time to live of its own (as for [`KvStore::put_for`]);
     /// returns its version.
     pub async fn put_with(
         &self,
@@ -3497,7 +3502,7 @@ impl Kv {
         self.write(key.as_ref(), headers, Some(value.as_ref()), expect, ttl, false).await
     }
 
-    /// Like [`Kv::put_with`], waiting until every durable replica has
+    /// Like [`KvStore::put_with`], waiting until every durable replica has
     /// `fdatasync`ed the write to disk before answering.
     pub async fn put_sync_with(
         &self,
@@ -3525,7 +3530,7 @@ impl Kv {
         self.write(key.as_ref(), &Headers::new(), None, Some(expect), None, false).await
     }
 
-    /// Like [`Kv::delete_if`], waiting until every durable replica has
+    /// Like [`KvStore::delete_if`], waiting until every durable replica has
     /// `fdatasync`ed the delete to disk before answering.
     pub async fn delete_sync_if(&self, key: impl AsRef<[u8]>, expect: u64) -> Result<u64, Error> {
         self.write(key.as_ref(), &Headers::new(), None, Some(expect), None, true).await
@@ -3596,18 +3601,18 @@ impl Kv {
         self.incr_inner(key.as_ref(), delta, None, false).await
     }
 
-    /// Like [`Kv::incr`], with an explicit per-write `ttl` in whole seconds (`Some(Duration::ZERO)`: forever;
-    /// `None`: the key-value's default TTL).
+    /// Like [`KvStore::incr`], with an explicit per-write `ttl` in whole seconds (`Some(Duration::ZERO)`: forever;
+    /// `None`: the KV store's default TTL).
     pub async fn incr_with(&self, key: impl AsRef<[u8]>, delta: i64, ttl: Option<Duration>) -> Result<IncrResult, Error> {
         self.incr_inner(key.as_ref(), delta, ttl, false).await
     }
 
-    /// Like [`Kv::incr`], waiting for durable `fdatasync` on leader and in-sync replicas.
+    /// Like [`KvStore::incr`], waiting for durable `fdatasync` on leader and in-sync replicas.
     pub async fn incr_sync(&self, key: impl AsRef<[u8]>, delta: i64) -> Result<IncrResult, Error> {
         self.incr_inner(key.as_ref(), delta, None, true).await
     }
 
-    /// Like [`Kv::incr_with`], waiting for durable `fdatasync` on leader and in-sync replicas.
+    /// Like [`KvStore::incr_with`], waiting for durable `fdatasync` on leader and in-sync replicas.
     pub async fn incr_with_sync(
         &self,
         key: impl AsRef<[u8]>,
@@ -3624,20 +3629,20 @@ impl Kv {
         self.incr_inner(key.as_ref(), neg, None, false).await
     }
 
-    /// Like [`Kv::decr`], with an explicit per-write `ttl` in whole seconds (`Some(Duration::ZERO)`: forever;
-    /// `None`: the key-value's default TTL).
+    /// Like [`KvStore::decr`], with an explicit per-write `ttl` in whole seconds (`Some(Duration::ZERO)`: forever;
+    /// `None`: the KV store's default TTL).
     pub async fn decr_with(&self, key: impl AsRef<[u8]>, delta: i64, ttl: Option<Duration>) -> Result<IncrResult, Error> {
         let neg = delta.checked_neg().ok_or_else(|| Error::Invalid("counter overflow".into()))?;
         self.incr_inner(key.as_ref(), neg, ttl, false).await
     }
 
-    /// Like [`Kv::decr`], waiting for durable `fdatasync` on leader and in-sync replicas.
+    /// Like [`KvStore::decr`], waiting for durable `fdatasync` on leader and in-sync replicas.
     pub async fn decr_sync(&self, key: impl AsRef<[u8]>, delta: i64) -> Result<IncrResult, Error> {
         let neg = delta.checked_neg().ok_or_else(|| Error::Invalid("counter overflow".into()))?;
         self.incr_inner(key.as_ref(), neg, None, true).await
     }
 
-    /// Like [`Kv::decr_with`], waiting for durable `fdatasync` on leader and in-sync replicas.
+    /// Like [`KvStore::decr_with`], waiting for durable `fdatasync` on leader and in-sync replicas.
     pub async fn decr_with_sync(
         &self,
         key: impl AsRef<[u8]>,
@@ -3745,8 +3750,35 @@ impl Kv {
         .await
     }
 
+    /// Write to several keys atomically: all of the writes happen or none.
+    /// Returns the version each write got.
+    pub async fn batch(&self, writes: impl IntoIterator<Item = KvWrite>) -> Result<Vec<u64>, Error> {
+        self.batch_with(writes, false).await
+    }
+
+    /// Like [`KvStore::batch`], waiting until every durable replica has
+    /// `fdatasync`ed the batch to disk before answering.
+    pub async fn batch_sync(&self, writes: impl IntoIterator<Item = KvWrite>) -> Result<Vec<u64>, Error> {
+        self.batch_with(writes, true).await
+    }
+
+    async fn batch_with(&self, writes: impl IntoIterator<Item = KvWrite>, sync: bool) -> Result<Vec<u64>, Error> {
+        let items = writes
+            .into_iter()
+            .map(|KvWrite { key, value, headers, expect, ttl }| BatchItem {
+                kv: self.name.clone(),
+                key,
+                headers,
+                value,
+                expect,
+                ttl,
+            })
+            .collect();
+        self.client.kv_batch_with(items, sync).await
+    }
+
     /// Delete every key starting with `prefix` in batches; returns the total
-    /// number of keys deleted. `prefix` must not be empty; use [`Kv::clear`] to
+    /// number of keys deleted. `prefix` must not be empty; use [`KvStore::clear`] to
     /// delete all keys in this key-value store.
     pub async fn delete_prefix(&self, prefix: impl AsRef<[u8]>) -> Result<u64, Error> {
         let prefix = prefix.as_ref();
@@ -3766,19 +3798,8 @@ impl Kv {
                 break;
             }
             let last_key = items.last().unwrap().0.clone();
-            let batch: Vec<BatchItem> = items
-                .into_iter()
-                .map(|(key, _)| BatchItem {
-                    kv: self.name.clone(),
-                    key,
-                    headers: Headers::new(),
-                    value: None,
-                    expect: None,
-                    ttl: None,
-                })
-                .collect();
-            let n = batch.len() as u64;
-            self.client.kv_batch(batch).await?;
+            let n = items.len() as u64;
+            self.batch(items.into_iter().map(|(key, _)| KvWrite::delete(key))).await?;
             deleted += n;
             if !more {
                 break;
@@ -3812,6 +3833,82 @@ fn validate_path_segment(what: &str, s: &str) -> Result<(), Error> {
         return Err(Error::Invalid(format!("invalid {what} name '{s}'")));
     }
     Ok(())
+}
+
+/// Handle to one schedule: create or update it, inspect it, pause and resume
+/// it, run it now, or delete it. From [`Client::schedule`].
+#[derive(Clone)]
+pub struct ScheduleHandle {
+    client: Client,
+    name: String,
+}
+
+impl ScheduleHandle {
+    /// Schedule name this handle is bound to.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Declaratively ensure a schedule exists in this namespace with these
+    /// settings (requires namespace `read_write` role): the cluster publishes to
+    /// its subject once per tick, from one node. A change starts its ticks
+    /// afresh.
+    pub async fn ensure(&self, spec: ScheduleSpec) -> Result<AppliedSchedule, Error> {
+        let answer = self.client.admin_request("PUT", &bound::admin_path(&["schedules", &self.name]), Bytes::from(spec.to_json()?)).await?;
+        if answer.is_success() {
+            resources::parse_applied_schedule(&answer.body).map_err(Error::Invalid)
+        } else {
+            Err(admin_error(answer))
+        }
+    }
+
+    /// The schedule's settings and state (`None` if it does not exist).
+    pub async fn info(&self) -> Result<Option<ScheduleInfo>, Error> {
+        let answer = self.client.admin_request("GET", &bound::admin_path(&["schedules", &self.name]), Bytes::new()).await?;
+        if answer.is_success() {
+            resources::parse_schedule(&answer.body).map(Some).map_err(Error::Invalid)
+        } else if answer.status == 404 {
+            Ok(None)
+        } else {
+            Err(admin_error(answer))
+        }
+    }
+
+    /// Delete the schedule (requires namespace `read_write` role): false if it did not exist.
+    pub async fn delete(&self) -> Result<bool, Error> {
+        let answer = self.client.admin_request("DELETE", &bound::admin_path(&["schedules", &self.name]), Bytes::new()).await?;
+        if answer.is_success() {
+            Ok(true)
+        } else if answer.status == 404 {
+            Ok(false)
+        } else {
+            Err(admin_error(answer))
+        }
+    }
+
+    /// Pause the schedule (requires namespace `read_write` role).
+    pub async fn pause(&self) -> Result<ScheduleInfo, Error> {
+        self.action("pause").await
+    }
+
+    /// Resume the paused schedule, from its next tick (requires namespace `read_write` role).
+    pub async fn resume(&self) -> Result<ScheduleInfo, Error> {
+        self.action("resume").await
+    }
+
+    /// Publish the schedule's message now, outside its ticks (read-write access).
+    pub async fn run(&self) -> Result<ScheduleInfo, Error> {
+        self.action("run").await
+    }
+
+    async fn action(&self, action: &str) -> Result<ScheduleInfo, Error> {
+        let answer = self.client.admin_request("POST", &bound::admin_path(&["schedules", &self.name, action]), Bytes::new()).await?;
+        if answer.is_success() {
+            resources::parse_schedule(&answer.body).map_err(Error::Invalid)
+        } else {
+            Err(admin_error(answer))
+        }
+    }
 }
 
 /// Handle to one queue for read-only inspection (`peek`/`get`), single/batch
@@ -3981,85 +4078,46 @@ impl QueueHandle {
         }
     }
 
-    /// Open a named durable [`Consumer`] for this queue.
+    /// Consume this queue under a consumer name. Clients using the same name
+    /// share the messages between them; different names each get them all.
     pub fn consumer(&self, name: &str) -> Consumer {
-        self.client.consumer(&self.name, name)
+        Consumer {
+            client: self.client.clone(),
+            queue: self.name.clone(),
+            name: name.to_string(),
+            ready: VecDeque::new(),
+            batch: 64,
+            from_new: false,
+            filter: String::new(),
+        }
     }
 
-    /// Update live controls on consumer `consumer`.
+    /// The older way to write [`Consumer::set_controls`].
+    #[deprecated(note = "use `consumer(name).set_controls(…)`")]
     pub async fn set_consumer_controls(
         &self,
         consumer: &str,
         controls: QueueControls,
     ) -> Result<Option<ConsumerInfo>, Error> {
-        validate_path_segment("queue", &self.name)?;
-        validate_path_segment("consumer", consumer)?;
-        let answer = self
-            .client
-            .admin_request(
-                "PATCH",
-                &bound::admin_path(&["queues", &self.name, "consumers", consumer, "controls"]),
-                Bytes::from(controls.to_json()),
-            )
-            .await?;
-        if answer.is_success() {
-            resources::parse_consumer_controls_reply(&answer.body).map_err(Error::Invalid)
-        } else if answer.status == 404 && std::str::from_utf8(&answer.body).is_ok_and(|s| s.contains("has no consumer")) {
-            Ok(None)
-        } else {
-            Err(admin_error(answer))
-        }
+        self.consumer(consumer).set_controls(controls).await
     }
 
-    /// Pause deliveries for consumer `consumer`.
+    /// The older way to write [`Consumer::pause`].
+    #[deprecated(note = "use `consumer(name).pause()`")]
     pub async fn pause_consumer(&self, consumer: &str) -> Result<Option<ConsumerInfo>, Error> {
-        validate_path_segment("queue", &self.name)?;
-        validate_path_segment("consumer", consumer)?;
-        let answer = self
-            .client
-            .admin_request("POST", &bound::admin_path(&["queues", &self.name, "consumers", consumer, "pause"]), Bytes::new())
-            .await?;
-        if answer.is_success() {
-            resources::parse_consumer_controls_reply(&answer.body).map_err(Error::Invalid)
-        } else if answer.status == 404 && std::str::from_utf8(&answer.body).is_ok_and(|s| s.contains("has no consumer")) {
-            Ok(None)
-        } else {
-            Err(admin_error(answer))
-        }
+        self.consumer(consumer).pause().await
     }
 
-    /// Resume deliveries for consumer `consumer`.
+    /// The older way to write [`Consumer::resume`].
+    #[deprecated(note = "use `consumer(name).resume()`")]
     pub async fn resume_consumer(&self, consumer: &str) -> Result<Option<ConsumerInfo>, Error> {
-        validate_path_segment("queue", &self.name)?;
-        validate_path_segment("consumer", consumer)?;
-        let answer = self
-            .client
-            .admin_request("POST", &bound::admin_path(&["queues", &self.name, "consumers", consumer, "resume"]), Bytes::new())
-            .await?;
-        if answer.is_success() {
-            resources::parse_consumer_controls_reply(&answer.body).map_err(Error::Invalid)
-        } else if answer.status == 404 && std::str::from_utf8(&answer.body).is_ok_and(|s| s.contains("has no consumer")) {
-            Ok(None)
-        } else {
-            Err(admin_error(answer))
-        }
+        self.consumer(consumer).resume().await
     }
 
-    /// Delete (forget) consumer `consumer` from this queue (`Ok(false)` if the queue did not exist).
+    /// The older way to write [`Consumer::delete`].
+    #[deprecated(note = "use `consumer(name).delete()`")]
     pub async fn delete_consumer(&self, consumer: &str) -> Result<bool, Error> {
-        validate_path_segment("queue", &self.name)?;
-        validate_path_segment("consumer", consumer)?;
-        let answer = self
-            .client
-            .admin_request("DELETE", &bound::admin_path(&["queues", &self.name, "consumers", consumer]), Bytes::new())
-            .await?;
-        if answer.is_success() {
-            Ok(true)
-        } else if answer.status == 404 {
-            Ok(false)
-        } else {
-            Err(admin_error(answer))
-        }
+        self.consumer(consumer).delete().await
     }
 }
 
@@ -4296,7 +4354,7 @@ impl Consumer {
         let name = self.name.clone();
         let seqs = seqs.to_vec();
         let handle = tokio::spawn(async move {
-            let consumer = client.consumer(&queue, &name);
+            let consumer = client.queue(queue).consumer(&name);
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep(every) => {}
@@ -4349,24 +4407,52 @@ impl Consumer {
         .await
     }
 
-    /// Pause deliveries for this consumer on its queue.
+    /// Pause deliveries for this consumer on its queue (`None` if the queue has
+    /// no such consumer).
     pub async fn pause(&self) -> Result<Option<ConsumerInfo>, Error> {
-        self.client.queue(&self.queue).pause_consumer(&self.name).await
+        self.control("POST", "pause", Bytes::new()).await
     }
 
-    /// Resume deliveries for this consumer on its queue.
+    /// Resume deliveries for this consumer on its queue (`None` if the queue has
+    /// no such consumer).
     pub async fn resume(&self) -> Result<Option<ConsumerInfo>, Error> {
-        self.client.queue(&self.queue).resume_consumer(&self.name).await
+        self.control("POST", "resume", Bytes::new()).await
     }
 
-    /// Update live controls (`paused`, `rate_limit`, `max_in_flight`) on this consumer.
+    /// Update live controls (`paused`, `rate_limit`, `max_in_flight`) on this
+    /// consumer (`None` if the queue has no such consumer).
     pub async fn set_controls(&self, controls: QueueControls) -> Result<Option<ConsumerInfo>, Error> {
-        self.client.queue(&self.queue).set_consumer_controls(&self.name, controls).await
+        self.control("PATCH", "controls", Bytes::from(controls.to_json())).await
     }
 
-    /// Delete (forget) this consumer's state from its queue.
+    async fn control(&self, method: &str, action: &str, body: Bytes) -> Result<Option<ConsumerInfo>, Error> {
+        validate_path_segment("queue", &self.queue)?;
+        validate_path_segment("consumer", &self.name)?;
+        let path = bound::admin_path(&["queues", &self.queue, "consumers", &self.name, action]);
+        let answer = self.client.admin_request(method, &path, body).await?;
+        if answer.is_success() {
+            resources::parse_consumer_controls_reply(&answer.body).map_err(Error::Invalid)
+        } else if answer.status == 404 && std::str::from_utf8(&answer.body).is_ok_and(|s| s.contains("has no consumer")) {
+            Ok(None)
+        } else {
+            Err(admin_error(answer))
+        }
+    }
+
+    /// Delete (forget) this consumer's state from its queue (`Ok(false)` if the
+    /// queue did not exist).
     pub async fn delete(&self) -> Result<bool, Error> {
-        self.client.queue(&self.queue).delete_consumer(&self.name).await
+        validate_path_segment("queue", &self.queue)?;
+        validate_path_segment("consumer", &self.name)?;
+        let path = bound::admin_path(&["queues", &self.queue, "consumers", &self.name]);
+        let answer = self.client.admin_request("DELETE", &path, Bytes::new()).await?;
+        if answer.is_success() {
+            Ok(true)
+        } else if answer.status == 404 {
+            Ok(false)
+        } else {
+            Err(admin_error(answer))
+        }
     }
 }
 
@@ -5030,6 +5116,27 @@ impl Catalog {
         Collection { client: self.client.clone(), catalog: self.name.clone(), name: name.into() }
     }
 
+    /// Keep this catalog's collections as they are now, to read them over
+    /// several searches that all see the same documents, whatever is written
+    /// meanwhile. To read a whole collection, page through it by `id`
+    /// (`where id > $1`, `sort: id asc`) until a page is empty.
+    ///
+    /// The snapshot lives in the memory of one node. It ends at
+    /// [`CatalogSnapshot::close`], after 60 seconds without a search, when
+    /// that node runs short of memory, and when it restarts; searches in it
+    /// then answer [`Error::NotFound`], and the reading starts over in a new one.
+    pub async fn snapshot(&self) -> Result<CatalogSnapshot, Error> {
+        match self.client.search_op(SearchOp::CreateSnapshot { catalog: self.name.clone() }).await? {
+            SearchReply::Snapshot { id, idle_timeout_ms } => Ok(CatalogSnapshot {
+                catalog: self.clone(),
+                id,
+                idle_timeout: Duration::from_millis(idle_timeout_ms.into()),
+            }),
+            SearchReply::Error(e) => Err(search_wire_error(e)),
+            _ => Err(Error::Invalid("unexpected search reply".into())),
+        }
+    }
+
     /// Declaratively ensure a search collection exists with the given schema
     /// inside this catalog (requires namespace `read_write` role).
     pub async fn ensure_collection(&self, name: &str, spec: CollectionSpec) -> Result<AppliedCollection, Error> {
@@ -5096,6 +5203,44 @@ impl Catalog {
             .search_op(SearchOp::DeleteCollection { catalog: self.name.clone(), name: name.to_string() })
             .await?
         {
+            SearchReply::Deleted { deleted } => Ok(deleted),
+            SearchReply::Error(e) if e.code == searchwire::SEARCH_NOT_FOUND => Ok(false),
+            SearchReply::Error(e) => Err(search_wire_error(e)),
+            _ => Err(Error::Invalid("unexpected search reply".into())),
+        }
+    }
+}
+
+/// A catalog as it was at one moment (from [`Catalog::snapshot`]).
+#[derive(Clone)]
+pub struct CatalogSnapshot {
+    catalog: Catalog,
+    id: String,
+    idle_timeout: Duration,
+}
+
+impl CatalogSnapshot {
+    /// What [`SearchQuery::snapshot`] takes, to read it from elsewhere with
+    /// the same token.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// How long it stays open without a search.
+    pub fn idle_timeout(&self) -> Duration {
+        self.idle_timeout
+    }
+
+    /// Search `collection` as it was when the snapshot was taken.
+    pub async fn search(&self, collection: &str, query: &SearchQuery) -> Result<SearchResult, Error> {
+        let query = SearchQuery { snapshot: Some(self.id.clone()), ..query.clone() };
+        self.catalog.collection(collection).search(&query).await
+    }
+
+    /// End it, freeing what it kept. `false` if it had ended already.
+    pub async fn close(self) -> Result<bool, Error> {
+        let op = SearchOp::CloseSnapshot { catalog: self.catalog.name.clone(), snapshot: self.id };
+        match self.catalog.client.search_op(op).await? {
             SearchReply::Deleted { deleted } => Ok(deleted),
             SearchReply::Error(e) if e.code == searchwire::SEARCH_NOT_FOUND => Ok(false),
             SearchReply::Error(e) => Err(search_wire_error(e)),
@@ -5758,7 +5903,7 @@ impl Drop for Lock {
 const KV_RETRY_FOR: Duration = Duration::from_secs(8);
 const QUEUE_RETRY_FOR: Duration = Duration::from_secs(8);
 
-/// How long [`Client::sql_query`] keeps sending a statement the database
+/// How long [`DatabaseHandle::sql_query`] keeps sending a statement the database
 /// refused while its primary changes.
 const SQL_RETRY_FOR: Duration = Duration::from_secs(8);
 

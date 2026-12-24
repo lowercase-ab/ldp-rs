@@ -8,7 +8,7 @@
 //! The host owns placement (shard locks), one turn at a time per actor,
 //! deactivation and reminders. State is the application's: an actor kind is
 //! registered with an activation function, which loads the actor with
-//! whatever the application has (a database handle, a key-value, config) and
+//! whatever the application has (a database handle, a KV store, config) and
 //! writes it back in `handle` or `flush`, carrying [`ActorCtx::fencing_token`]
 //! into the write (`where fencing_token <= $token`) so a host that lost the
 //! shard cannot overwrite a newer owner.
@@ -1011,8 +1011,8 @@ async fn run_mailbox(
     out: mpsc::UnboundedSender<(String, TurnMsg)>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let mut consumer = client.consumer(&queue, &name).filter(format!("{prefix}>")).batch(32);
-    let acker = Arc::new(client.consumer(&queue, &name).filter(format!("{prefix}>")));
+    let mut consumer = client.queue(&queue).consumer(&name).filter(format!("{prefix}>")).batch(32);
+    let acker = Arc::new(client.queue(&queue).consumer(&name).filter(format!("{prefix}>")));
     while !*stop.borrow() && !lock.is_lost() {
         let delivery = match consumer.poll(MAILBOX_POLL).await {
             Ok(Some(Delivery::Message(m))) => m,
