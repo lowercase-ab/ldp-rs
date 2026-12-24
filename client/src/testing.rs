@@ -689,7 +689,7 @@ impl SimHarness {
         struct R {
             evicted: u64,
         }
-        let path = format!("/namespaces/{}/kvs/{kv}/evict", self.default_namespace);
+        let path = format!("/namespaces/{}/kv-stores/{kv}/evict", self.default_namespace);
         let r: R = self
             .control("POST", &path, Some(json!({ "keys": keys, "emitEvents": emit_events })))
             .await?;
@@ -706,7 +706,7 @@ impl SimHarness {
         struct R {
             evicted: u64,
         }
-        let path = format!("/namespaces/{}/kvs/{kv}/evict", self.default_namespace);
+        let path = format!("/namespaces/{}/kv-stores/{kv}/evict", self.default_namespace);
         let r: R = self
             .control("POST", &path, Some(json!({ "prefix": prefix, "emitEvents": emit_events })))
             .await?;
@@ -718,7 +718,7 @@ impl SimHarness {
         struct R {
             evicted: u64,
         }
-        let path = format!("/namespaces/{}/kvs/{kv}/evict", self.default_namespace);
+        let path = format!("/namespaces/{}/kv-stores/{kv}/evict", self.default_namespace);
         let r: R = self
             .control("POST", &path, Some(json!({ "all": true, "emitEvents": emit_events })))
             .await?;
@@ -726,13 +726,13 @@ impl SimHarness {
     }
 
     pub async fn set_kv_full(&self, kv: &str, full: bool) -> Result<(), Error> {
-        let path = format!("/namespaces/{}/kvs/{kv}/full", self.default_namespace);
+        let path = format!("/namespaces/{}/kv-stores/{kv}/full", self.default_namespace);
         let _: Value = self.control("POST", &path, Some(json!({ "full": full }))).await?;
         Ok(())
     }
 
     pub async fn set_kv_stale_lag(&self, kv: &str, enabled: bool) -> Result<(), Error> {
-        let path = format!("/namespaces/{}/kvs/{kv}/stale_lag", self.default_namespace);
+        let path = format!("/namespaces/{}/kv-stores/{kv}/stale_lag", self.default_namespace);
         let _: Value = self.control("POST", &path, Some(json!({ "enabled": enabled }))).await?;
         Ok(())
     }

@@ -86,12 +86,12 @@
 //!               chunked SQL stream)
 //!
 //! namespace admin (request and answer, matched by request id): the namespace
-//! resource endpoints on the data HTTP API (`/v1/namespaces/<namespace>/kvs`,
+//! resource endpoints on the data HTTP API (`/v1/namespaces/<namespace>/kv-stores`,
 //! `/queues`, `/databases`) in a frame, for the connection's namespace and as
 //! its credentials (GET needs any role; PUT/DELETE need Admin)
 //!   ADMIN_REQ   0x2c  u32 request id | str method | str path | blob body
-//!               path: under `/v1/namespaces/<namespace>`, e.g. `/kvs`,
-//!               `/kvs/users`, `/queues/jobs`, `/databases/main`; body: JSON
+//!               path: under `/v1/namespaces/<namespace>`, e.g. `/kv-stores`,
+//!               `/kv-stores/users`, `/queues/jobs`, `/databases/main`; body: JSON
 //!   ADMIN_RESP  0x2d  u32 request id | u16 HTTP status | blob body (JSON)
 //!
 //! locks (request and answer, matched by request id; errors as for

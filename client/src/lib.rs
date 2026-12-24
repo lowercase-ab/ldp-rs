@@ -439,7 +439,7 @@ enum Pending {
     Timer(oneshot::Sender<TimerReply>),
 }
 
-/// The answer to a namespace admin HTTP-over-binary request (`/kvs`, `/queues`, `/databases`).
+/// The answer to a namespace admin HTTP-over-binary request (`/kv-stores`, `/queues`, `/databases`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminAnswer {
     pub status: u16,
@@ -2371,7 +2371,7 @@ impl Client {
     }
 
     /// Send a namespace resource management request (`GET`/`PUT`/`DELETE`
-    /// under `/kvs`, `/queues`, `/databases`) over the binary protocol.
+    /// under `/kv-stores`, `/queues`, `/databases`) over the binary protocol.
     /// Retries transient 503/disconnects for up to 10 s because these
     /// operations are idempotent.
     pub async fn admin_request(&self, method: &str, path: &str, body: Bytes) -> Result<AdminAnswer, Error> {
@@ -2631,7 +2631,7 @@ impl Client {
     /// `tier` differs from the existing KV. Replication needs no setting:
     /// copies follow the eligible nodes.
     pub(crate) async fn ensure_kv_store(&self, name: &str, spec: KvStoreSpec) -> Result<AppliedKvStore, Error> {
-        let answer = self.admin_request("PUT", &bound::admin_path(&["kvs", name]), Bytes::from(spec.to_json()?)).await?;
+        let answer = self.admin_request("PUT", &bound::admin_path(&["kv-stores", name]), Bytes::from(spec.to_json()?)).await?;
         if answer.is_success() {
             resources::parse_applied_kv(&answer.body).map_err(Error::Invalid)
         } else {
@@ -2641,7 +2641,7 @@ impl Client {
 
     /// Inspect one KV store in this namespace (`None` if it does not exist).
     pub async fn get_kv_store(&self, name: &str) -> Result<Option<KvStoreInfo>, Error> {
-        let answer = self.admin_request("GET", &bound::admin_path(&["kvs", name]), Bytes::new()).await?;
+        let answer = self.admin_request("GET", &bound::admin_path(&["kv-stores", name]), Bytes::new()).await?;
         if answer.is_success() {
             resources::parse_kv(&answer.body).map(Some).map_err(Error::Invalid)
         } else if answer.status == 404 {
@@ -2665,8 +2665,7 @@ impl Client {
 
     /// List KV stores in this namespace.
     pub async fn list_kv_stores(&self) -> Result<Vec<KvStoreInfo>, Error> {
-        // The older path: servers up to 0.2.5 do not know `/kv-stores`.
-        let answer = self.admin_request("GET", "/kvs", Bytes::new()).await?;
+        let answer = self.admin_request("GET", "/kv-stores", Bytes::new()).await?;
         if answer.is_success() {
             resources::parse_kv_list(&answer.body).map_err(Error::Invalid)
         } else {
@@ -2677,7 +2676,7 @@ impl Client {
     /// Delete a KV store from this namespace (requires namespace `admin` role).
     /// Returns `Ok(true)` if deleted, or `Ok(false)` if it did not exist.
     pub(crate) async fn delete_kv_store(&self, name: &str) -> Result<bool, Error> {
-        let answer = self.admin_request("DELETE", &bound::admin_path(&["kvs", name]), Bytes::new()).await?;
+        let answer = self.admin_request("DELETE", &bound::admin_path(&["kv-stores", name]), Bytes::new()).await?;
         if answer.is_success() {
             Ok(true)
         } else if answer.status == 404 {

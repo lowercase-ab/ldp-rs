@@ -1696,7 +1696,7 @@ fn parse_read_replicas(v: &JVal) -> Option<ReadReplicas> {
 pub(crate) fn parse_applied_kv(body: &[u8]) -> Result<AppliedKvStore, String> {
     let root = Parser::new(body).parse_val()?;
     let outcome = parse_outcome(&root);
-    let kv = parse_kv_val(root.get("kv").ok_or("missing kv field")?)?;
+    let kv = parse_kv_val(root.get("kvStore").ok_or("missing kvStore field")?)?;
     Ok(AppliedKvStore { outcome, kv })
 }
 
@@ -1706,7 +1706,7 @@ pub(crate) fn parse_kv(body: &[u8]) -> Result<KvStoreInfo, String> {
 
 pub(crate) fn parse_kv_list(body: &[u8]) -> Result<Vec<KvStoreInfo>, String> {
     let root = Parser::new(body).parse_val()?;
-    let arr = root.get("kvs").and_then(JVal::as_arr).ok_or("missing kvs array")?;
+    let arr = root.get("kvStores").and_then(JVal::as_arr).ok_or("missing kvStores array")?;
     arr.iter().map(parse_kv_val).collect()
 }
 
@@ -2029,7 +2029,7 @@ mod tests {
         );
         assert_eq!(KvStoreSpec::new().no_publish().to_json().unwrap(), r#"{"publishTo":null}"#);
         let parsed = parse_applied_kv(
-            br#"{"applied":"created","kv":{"name":"sessions","tier":"memory","tolerance":2,"readReplicas":"all","ttlSecs":900,"maxBytes":1024,"whenFull":"evict","publishTo":"kv.sessions","createdAt":"2027-01-01T00:00:00Z","createdBy":"token:app"}}"#,
+            br#"{"applied":"created","kvStore":{"name":"sessions","tier":"memory","tolerance":2,"readReplicas":"all","ttlSecs":900,"maxBytes":1024,"whenFull":"evict","publishTo":"kv.sessions","createdAt":"2027-01-01T00:00:00Z","createdBy":"token:app"}}"#,
         )
         .unwrap();
         assert_eq!(parsed.outcome, ResourceOutcome::Created);
