@@ -64,8 +64,6 @@ pub use timestamp::{ParseTimestampError, Timestamp};
 pub use ldp_client_macros::{
     migrations, query, query_as, query_file, query_file_as, query_file_scalar, query_scalar,
 };
-#[allow(deprecated)]
-pub use resources::{AppliedKv, KvInfo, KvSpec};
 pub use resources::{
     AppliedCatalog, AppliedDatabase, AppliedKvStore, AppliedQueue, AppliedSchedule, CatalogInfo, CatalogSpec, ConsumerInfo,
     DatabaseInfo, DatabaseSpec, DeleteResult, FollowedOutboxResult, KvStoreInfo, KvStoreSpec, Missed, OutboxDrop,
@@ -1493,25 +1491,6 @@ impl Client {
         KvStore { client: self.clone(), name: name.to_string() }
     }
 
-    /// The older name of [`Client::kv_store`].
-    #[deprecated(note = "use `kv_store`")]
-    pub fn kv(&self, name: &str) -> KvStore {
-        self.kv_store(name)
-    }
-
-    /// The older way to write [`KvStore::batch`]: every item names the same KV
-    /// store.
-    #[deprecated(note = "use `kv_store(name).batch(…)`")]
-    pub async fn kv_batch(&self, items: Vec<BatchItem>) -> Result<Vec<u64>, Error> {
-        self.kv_batch_with(items, false).await
-    }
-
-    /// The older way to write [`KvStore::batch_sync`].
-    #[deprecated(note = "use `kv_store(name).batch_sync(…)`")]
-    pub async fn kv_batch_sync(&self, items: Vec<BatchItem>) -> Result<Vec<u64>, Error> {
-        self.kv_batch_with(items, true).await
-    }
-
     async fn kv_batch_with(&self, items: Vec<BatchItem>, sync: bool) -> Result<Vec<u64>, Error> {
         let kv = items.first().map(|i| i.kv.clone()).ok_or_else(|| Error::Invalid("empty batch".into()))?;
         let span = tracing::debug_span!(
@@ -2443,35 +2422,6 @@ impl Client {
         .await
     }
 
-    /// The older way to write [`DatabaseHandle::outbox_status`].
-    #[deprecated(note = "use `db(name).outbox_status()`")]
-    pub async fn outbox_status(&self, database: &str) -> Result<OutboxStatus, Error> {
-        self.db(database).outbox_status().await
-    }
-
-    /// The older way to write [`DatabaseHandle::syncs_status`].
-    #[deprecated(note = "use `db(name).syncs_status()`")]
-    pub async fn syncs_status(&self, database: &str) -> Result<SyncsStatus, Error> {
-        self.db(database).syncs_status().await
-    }
-
-    /// The older way to write [`DatabaseHandle::wait_outbox`].
-    #[deprecated(note = "use `db(name).wait_outbox(…)`")]
-    pub async fn wait_outbox(&self, database: &str, opts: &WaitOutboxOptions) -> Result<WaitOutboxResult, Error> {
-        self.db(database).wait_outbox(opts).await
-    }
-
-    /// The older way to write [`DatabaseHandle::wait_sync`].
-    #[deprecated(note = "use `db(name).wait_sync(…)`")]
-    pub async fn wait_sync(
-        &self,
-        database: &str,
-        sync: &str,
-        opts: &WaitSyncOptions,
-    ) -> Result<WaitOutboxResult, Error> {
-        self.db(database).wait_sync(sync, opts).await
-    }
-
     /// Publish `payload` to `subject` later: after `opts.delay`, or at
     /// `opts.at`. The namespace's timers keep it (durably, replicated) and
     /// publish it when it is due, like [`Client::publish_stored`]: to the
@@ -2586,42 +2536,6 @@ impl Client {
         }
     }
 
-    /// The older way to write [`ScheduleHandle::ensure`].
-    #[deprecated(note = "use `schedule(name).ensure(…)`")]
-    pub async fn ensure_schedule(&self, name: &str, spec: ScheduleSpec) -> Result<AppliedSchedule, Error> {
-        self.schedule(name).ensure(spec).await
-    }
-
-    /// The older way to write [`ScheduleHandle::info`].
-    #[deprecated(note = "use `schedule(name).info()`")]
-    pub async fn get_schedule(&self, name: &str) -> Result<Option<ScheduleInfo>, Error> {
-        self.schedule(name).info().await
-    }
-
-    /// The older way to write [`ScheduleHandle::delete`].
-    #[deprecated(note = "use `schedule(name).delete()`")]
-    pub async fn delete_schedule(&self, name: &str) -> Result<bool, Error> {
-        self.schedule(name).delete().await
-    }
-
-    /// The older way to write [`ScheduleHandle::pause`].
-    #[deprecated(note = "use `schedule(name).pause()`")]
-    pub async fn pause_schedule(&self, name: &str) -> Result<ScheduleInfo, Error> {
-        self.schedule(name).pause().await
-    }
-
-    /// The older way to write [`ScheduleHandle::resume`].
-    #[deprecated(note = "use `schedule(name).resume()`")]
-    pub async fn resume_schedule(&self, name: &str) -> Result<ScheduleInfo, Error> {
-        self.schedule(name).resume().await
-    }
-
-    /// The older way to write [`ScheduleHandle::run`].
-    #[deprecated(note = "use `schedule(name).run()`")]
-    pub async fn run_schedule(&self, name: &str) -> Result<ScheduleInfo, Error> {
-        self.schedule(name).run().await
-    }
-
     /// Declaratively ensure a KV store exists in this namespace with the
     /// specified settings (requires namespace `admin` role).
     ///
@@ -2649,18 +2563,6 @@ impl Client {
         } else {
             Err(admin_error(answer))
         }
-    }
-
-    /// The older name of [`Client::get_kv_store`].
-    #[deprecated(note = "use `get_kv_store`")]
-    pub async fn get_kv(&self, name: &str) -> Result<Option<KvStoreInfo>, Error> {
-        self.get_kv_store(name).await
-    }
-
-    /// The older name of [`Client::list_kv_stores`].
-    #[deprecated(note = "use `list_kv_stores`")]
-    pub async fn list_kvs(&self) -> Result<Vec<KvStoreInfo>, Error> {
-        self.list_kv_stores().await
     }
 
     /// List KV stores in this namespace.
@@ -3100,12 +3002,6 @@ impl Client {
         QueueHandle { client: self.clone(), name: name.into() }
     }
 
-    /// The older way to write [`QueueHandle::consumer`].
-    #[deprecated(note = "use `queue(name).consumer(…)`")]
-    pub fn consumer(&self, queue: &str, name: &str) -> Consumer {
-        self.queue(queue).consumer(name)
-    }
-
     async fn queue_request(&self, queue: &str, op: QueueOp, repeatable: bool) -> Result<QueueReply, Error> {
         self.queue_request_for(queue, op, repeatable, QUEUE_RETRY_FOR).await
     }
@@ -3398,10 +3294,6 @@ impl KvWrite {
         self
     }
 }
-
-/// The older name of [`KvStore`].
-#[deprecated(note = "use `KvStore`")]
-pub type Kv = KvStore;
 
 impl KvStore {
     fn unexpected<T>() -> Result<T, Error> {
@@ -4089,34 +3981,6 @@ impl QueueHandle {
             from_new: false,
             filter: String::new(),
         }
-    }
-
-    /// The older way to write [`Consumer::set_controls`].
-    #[deprecated(note = "use `consumer(name).set_controls(…)`")]
-    pub async fn set_consumer_controls(
-        &self,
-        consumer: &str,
-        controls: QueueControls,
-    ) -> Result<Option<ConsumerInfo>, Error> {
-        self.consumer(consumer).set_controls(controls).await
-    }
-
-    /// The older way to write [`Consumer::pause`].
-    #[deprecated(note = "use `consumer(name).pause()`")]
-    pub async fn pause_consumer(&self, consumer: &str) -> Result<Option<ConsumerInfo>, Error> {
-        self.consumer(consumer).pause().await
-    }
-
-    /// The older way to write [`Consumer::resume`].
-    #[deprecated(note = "use `consumer(name).resume()`")]
-    pub async fn resume_consumer(&self, consumer: &str) -> Result<Option<ConsumerInfo>, Error> {
-        self.consumer(consumer).resume().await
-    }
-
-    /// The older way to write [`Consumer::delete`].
-    #[deprecated(note = "use `consumer(name).delete()`")]
-    pub async fn delete_consumer(&self, consumer: &str) -> Result<bool, Error> {
-        self.consumer(consumer).delete().await
     }
 }
 

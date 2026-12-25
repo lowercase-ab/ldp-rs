@@ -853,12 +853,6 @@ impl DatabaseHandle {
         crate::resources::parse_syncs_status(&answer.body).map_err(Error::Invalid)
     }
 
-    /// The older name of [`DatabaseHandle::syncs_status`].
-    #[deprecated(note = "use `syncs_status`")]
-    pub async fn sync_status(&self) -> Result<crate::SyncsStatus, Error> {
-        self.syncs_status().await
-    }
-
     /// Wait until this database's outbox has drained through `opts.lsn` (or current LSN), optionally following downstream sync targets.
     pub async fn wait_outbox(&self, opts: &crate::WaitOutboxOptions) -> Result<crate::WaitOutboxResult, Error> {
         let db = crate::encode_path_segment(&self.database);

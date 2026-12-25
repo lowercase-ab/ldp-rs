@@ -15,7 +15,7 @@
 //!
 //! ```no_run
 //! use ldp_client::actors::{Actor, ActorCtx, ActorError, ActorHost, ActorMode, ActorRef, Reply};
-//! use ldp_client::Kv;
+//! use ldp_client::KvStore;
 //! use serde::{Deserialize, Serialize};
 //!
 //! #[derive(Serialize, Deserialize)]
@@ -29,10 +29,10 @@
 //! /// The kind's name and types, defined once: hosts register it, callers connect it.
 //! const COUNTERS: ActorRef<Add, Total> = ActorRef::define("counters");
 //!
-//! struct Counter { totals: Kv, total: i64 }
+//! struct Counter { totals: KvStore, total: i64 }
 //!
 //! impl Counter {
-//!     async fn load(totals: Kv, ctx: ActorCtx) -> Result<Self, ActorError> {
+//!     async fn load(totals: KvStore, ctx: ActorCtx) -> Result<Self, ActorError> {
 //!         let total = match totals.get(ctx.id()).await? {
 //!             Some(entry) => serde_json::from_slice::<Total>(&entry.value)?.total,
 //!             None => 0,
@@ -52,7 +52,7 @@
 //! }
 //!
 //! # async fn run(client: ldp_client::Client) -> Result<(), Box<dyn std::error::Error>> {
-//! let totals = client.kv("counter_totals");
+//! let totals = client.kv_store("counter_totals");
 //! let host = ActorHost::new(client.clone())
 //!     .register(&COUNTERS, ActorMode::Live, move |ctx| Counter::load(totals.clone(), ctx))
 //!     .start()

@@ -1517,8 +1517,7 @@ impl DeadLetterMeta {
 /// on [`KvEventOp::Delete`], [`KvEventOp::Expire`], and [`KvEventOp::Evict`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvEvent {
-    #[deprecated(note = "use `kv_store()`")]
-    pub kv: String,
+    pub(crate) kv: String,
     pub key: Bytes,
     pub op: KvEventOp,
     pub version: u64,
@@ -1528,7 +1527,6 @@ pub struct KvEvent {
 
 impl KvEvent {
     /// The KV store the entry is in.
-    #[allow(deprecated)]
     pub fn kv_store(&self) -> &str {
         &self.kv
     }
@@ -1661,7 +1659,6 @@ impl KvEvent {
     /// Parse KV mutation metadata from the headers of a pub/sub [`crate::Message`]
     /// or queue [`Delivered`] message. Returns `None` if the headers do not
     /// represent a KV event.
-    #[allow(deprecated)]
     pub fn from_headers(headers: &Headers) -> Option<KvEvent> {
         let kv = headers.get(KV_HEADER)?.to_string();
         let key = if let Some(k) = headers.get(KEY_HEADER) {

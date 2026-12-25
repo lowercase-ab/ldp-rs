@@ -238,27 +238,15 @@ pub struct KvStoreInfo {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppliedKvStore {
     pub outcome: ResourceOutcome,
-    #[deprecated(note = "use `kv_store()`")]
-    pub kv: KvStoreInfo,
+    pub(crate) kv: KvStoreInfo,
 }
 
 impl AppliedKvStore {
     /// The KV store as it is now.
-    #[allow(deprecated)]
     pub fn kv_store(&self) -> &KvStoreInfo {
         &self.kv
     }
 }
-
-/// The older name of [`KvStoreSpec`].
-#[deprecated(note = "use `KvStoreSpec`")]
-pub type KvSpec = KvStoreSpec;
-/// The older name of [`KvStoreInfo`].
-#[deprecated(note = "use `KvStoreInfo`")]
-pub type KvInfo = KvStoreInfo;
-/// The older name of [`AppliedKvStore`].
-#[deprecated(note = "use `AppliedKvStore`")]
-pub type AppliedKv = AppliedKvStore;
 
 /// Token-bucket delivery rate limit applied to a queue or consumer.
 /// Per-interval token-bucket delivery limit (`max` messages per `per_ms` window, optional `burst`).
@@ -1692,7 +1680,6 @@ fn parse_read_replicas(v: &JVal) -> Option<ReadReplicas> {
     }
 }
 
-#[allow(deprecated)]
 pub(crate) fn parse_applied_kv(body: &[u8]) -> Result<AppliedKvStore, String> {
     let root = Parser::new(body).parse_val()?;
     let outcome = parse_outcome(&root);
