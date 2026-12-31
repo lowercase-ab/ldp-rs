@@ -108,9 +108,9 @@ use tracing::Instrument as _;
 
 pub use proto::{
     Auth, BatchItem, DLQ_CONSUMER_HEADER, DLQ_DELIVERIES_HEADER, DLQ_MSG_ID_HEADER, DLQ_QUEUE_HEADER, DLQ_SEQ_HEADER,
-    DLQ_SUBJECT_HEADER, DeadLetterMeta, Delivered, Entry, Headers, KEY_BASE64_HEADER, KEY_HEADER, KV_HEADER, KvEvent,
-    KvEventOp, LockHolderInfo, LockInfo, LockMode, NodeAddr, OP_HEADER, PeekedMessage, Role, SCHEDULE_HEADER,
-    STATUS_HEADER, STATUS_NO_RESPONDERS, TICK_HEADER, TIME_HEADER, VERSION_HEADER, new_inbox,
+    DLQ_SUBJECT_HEADER, DeadLetterMeta, Delivered, Entry, FENCING_TOKEN_HEADER, Headers, KEY_BASE64_HEADER, KEY_HEADER,
+    KV_HEADER, KvEvent, KvEventOp, LockHolderInfo, LockInfo, LockMode, NodeAddr, OP_HEADER, PeekedMessage, Role,
+    SCHEDULE_HEADER, STATUS_HEADER, STATUS_NO_RESPONDERS, TICK_HEADER, TIME_HEADER, VERSION_HEADER, new_inbox,
 };
 use proto::{Connect, Connected, Frame, KvOp, KvReply, LockOp, LockReply, QueueOp, QueueReply, TimerOp, TimerReply};
 
@@ -139,6 +139,9 @@ pub enum Error {
     /// An expected version did not match; nothing was written.
     #[error("conflict: {0}")]
     Conflict(String),
+    /// A fenced write found a newer fencing token already stored; nothing was written.
+    #[error("fenced: stored token {stored} is newer than {token}")]
+    Fenced { stored: u64, token: u64 },
     /// The KV store could not take the request; nothing was done.
     #[error("unavailable: {0}")]
     Unavailable(String),
@@ -3405,6 +3408,94 @@ impl KvStore {
     ) -> Result<u64, Error> {
         let ttl = ttl.map(|t| whole_secs("ttl", t)).transpose()?;
         self.write(key.as_ref(), headers, Some(value.as_ref()), expect, ttl, true).await
+    }
+
+    /// Write a value guarded by a fencing `token` stored in the
+    /// [`FENCING_TOKEN_HEADER`] (`ldp-fencing-token`) header.
+    ///
+    /// Reads the current entry, verifies any stored token is `<= token`
+    /// (failing with [`Error::Fenced`] otherwise), and writes with CAS (`expect`)
+    /// in a bounded retry loop. Note: deleting or TTL-expiring a key removes its
+    /// headers, so write a tombstone via `put_fenced` if resurrection must be prevented.
+    pub async fn put_fenced(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>, token: u64) -> Result<u64, Error> {
+        self.write_fenced(key.as_ref(), &Headers::new(), value.as_ref(), token, None, false).await
+    }
+
+    /// Like [`KvStore::put_fenced`], waiting until every durable replica has
+    /// `fdatasync`ed the write to disk before answering.
+    pub async fn put_fenced_sync(
+        &self,
+        key: impl AsRef<[u8]>,
+        value: impl AsRef<[u8]>,
+        token: u64,
+    ) -> Result<u64, Error> {
+        self.write_fenced(key.as_ref(), &Headers::new(), value.as_ref(), token, None, true).await
+    }
+
+    /// Like [`KvStore::put_fenced`], with custom headers and an optional per-write `ttl`.
+    pub async fn put_fenced_with(
+        &self,
+        key: impl AsRef<[u8]>,
+        headers: &Headers,
+        value: impl AsRef<[u8]>,
+        token: u64,
+        ttl: Option<Duration>,
+    ) -> Result<u64, Error> {
+        self.write_fenced(key.as_ref(), headers, value.as_ref(), token, ttl, false).await
+    }
+
+    /// Like [`KvStore::put_fenced_with`], waiting until every durable replica has
+    /// `fdatasync`ed the write to disk before answering.
+    pub async fn put_fenced_sync_with(
+        &self,
+        key: impl AsRef<[u8]>,
+        headers: &Headers,
+        value: impl AsRef<[u8]>,
+        token: u64,
+        ttl: Option<Duration>,
+    ) -> Result<u64, Error> {
+        self.write_fenced(key.as_ref(), headers, value.as_ref(), token, ttl, true).await
+    }
+
+    async fn write_fenced(
+        &self,
+        key: &[u8],
+        headers: &Headers,
+        value: &[u8],
+        token: u64,
+        ttl: Option<Duration>,
+        sync: bool,
+    ) -> Result<u64, Error> {
+        const MAX_FENCED_CAS_RETRIES: usize = 64;
+        let ttl_secs = ttl.map(|t| whole_secs("ttl", t)).transpose()?;
+        let mut hdrs = headers.clone();
+        hdrs.insert(FENCING_TOKEN_HEADER, token.to_string());
+        hdrs.validate().map_err(|e| Error::Invalid(e.into()))?;
+        if self.name.len() > u16::MAX as usize || key.len() > u16::MAX as usize {
+            return Err(Error::Invalid("a key has 1 to 1024 bytes".into()));
+        }
+        for _ in 0..MAX_FENCED_CAS_RETRIES {
+            let expect = match self.get(key).await? {
+                None => 0,
+                Some(entry) => {
+                    if let Some(raw) = entry.headers.get(FENCING_TOKEN_HEADER) {
+                        let stored = raw
+                            .parse::<u64>()
+                            .map_err(|_| Error::Invalid(format!("invalid {FENCING_TOKEN_HEADER} header")))?;
+                        if stored > token {
+                            return Err(Error::Fenced { stored, token });
+                        }
+                    }
+                    entry.version
+                }
+            };
+            match self.write(key, &hdrs, Some(value), Some(expect), ttl_secs, sync).await {
+                Ok(v) => return Ok(v),
+                Err(Error::Conflict(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Conflict("fenced put exceeded CAS retries".into()))
     }
 
     pub async fn delete(&self, key: impl AsRef<[u8]>) -> Result<u64, Error> {

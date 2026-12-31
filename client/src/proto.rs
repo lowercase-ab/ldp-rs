@@ -641,6 +641,11 @@ impl Entry {
     pub fn json<T: serde::de::DeserializeOwned>(&self) -> Result<T, crate::Error> {
         serde_json::from_slice(&self.value).map_err(|e| crate::Error::Invalid(e.to_string()))
     }
+
+    /// Parse the `ldp-fencing-token` header as a `u64`, if present and valid.
+    pub fn fencing_token(&self) -> Option<u64> {
+        self.headers.get(FENCING_TOKEN_HEADER)?.parse::<u64>().ok()
+    }
 }
 
 /// One write of an atomic batch. `value: None` deletes the key. With
@@ -1013,6 +1018,8 @@ pub const DLQ_SUBJECT_HEADER: &str = "ldp-dlq-subject";
 pub const DLQ_SEQ_HEADER: &str = "ldp-dlq-seq";
 pub const DLQ_DELIVERIES_HEADER: &str = "ldp-dlq-deliveries";
 pub const DLQ_MSG_ID_HEADER: &str = "ldp-dlq-msg-id";
+/// Header carried by fenced KV writes (`KvStore::put_fenced`).
+pub const FENCING_TOKEN_HEADER: &str = "ldp-fencing-token";
 
 /// A request to a namespace's timers.
 #[derive(Clone, Debug, PartialEq, Eq)]
